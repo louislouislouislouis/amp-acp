@@ -15,6 +15,11 @@
 - Changing the model, the reasoning effort, or the agent mode once the thread exists returns an invalid-params error naming all three. Amp pins the model and effort at creation and keeps the thread's model even when `threads continue` receives another `--mode`.
 - Log a warning when `AMP_ACP_CONTINUE_LATEST` makes the first turn continue an existing thread, so a selected model or effort that Amp then ignores is not silently dropped.
 
+### Added
+
+- Add a **Visibility** config option (*Amp default*, *Private*, *Workspace*, *Group*, *Link*). Before the first turn it adds `--visibility` to the call that creates the thread. After, it runs `amp threads share <thread> --visibility <value>`; a refusal keeps the old value and sends an error notice. The value is saved with the session, and `session/load` takes the real visibility from `amp threads export`. *Amp default* sends no flag, so existing sessions behave as before.
+- Add `/share [private|workspace|group|link]`, `/link`, and `/multiplayer [on|off|<duration>]`. amp-acp answers them in the chat with the thread URL, without an Amp turn. `/multiplayer` runs `amp threads share multiplayer` and refuses local sessions, missing threads, and private threads.
+
 ## 0.13.0 - 2026-11-15
 
 ### Changed
