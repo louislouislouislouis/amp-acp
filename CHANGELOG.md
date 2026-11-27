@@ -14,6 +14,12 @@
 - The **Reasoning Effort** option lists only the efforts the selected model supports, read from `capabilities.efforts` in `amp plugins show-agent-options --json`. *Default* and agent modes offer only `auto`. Unsupported values return an invalid-params error.
 - Changing the model, the reasoning effort, or the agent mode once the thread exists returns an invalid-params error naming all three. Amp pins the model and effort at creation and keeps the thread's model even when `threads continue` receives another `--mode`.
 - Log a warning when `AMP_ACP_CONTINUE_LATEST` makes the first turn continue an existing thread, so a selected model or effort that Amp then ignores is not silently dropped.
+- The `amp-acp/thread/set-archived` extension still works. It now also records the archive state, so archived sessions leave the default `session/list`.
+
+### Added
+
+- Serve the ACP `session/archive`, `session/unarchive`, and `session/set_title` methods on ACP v1 and the v2 bridge, and advertise the `archive` and `title` session capabilities. Archive maps to `amp threads archive [--unarchive]`. Set title maps to `amp threads rename`, or to `--title` when Amp has not created the thread yet.
+- `session/list` takes the `archived` filter (`exclude` by default, `include`, `only`) and reports `archived` on every session.
 
 ## 0.13.0 - 2026-11-15
 
