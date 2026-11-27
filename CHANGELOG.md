@@ -8,12 +8,21 @@
 - Stop sending `--model` on continued turns. Amp rejects it on `threads continue` with "The --model flag is not enabled for your account". With a model selected, this broke each Orb turn after the first, and local turns that start a new CLI process, such as after `session/load` or a permission change.
 - Reject **Model** and **Reasoning Effort** changes while the first prompt is still creating the thread. Only changes after Amp reported the thread ID were rejected, so a change made during that window was accepted while the running turn kept the previous selection, leaving the session state and its saved mapping permanently out of step with the thread.
 - Keep the persisted reasoning effort on `session/load` and `session/resume` when the current model discovery reports a shorter effort list for the model. amp-acp narrowed the saved value to `auto` and then persisted the narrowed value, losing the original choice.
+- ACP v2 bridge: `session/resume` rejects unsupported `replayFrom` cursors with `-32602`, and always sends a `running` or `idle` `state_update` before responding.
+- ACP v2 bridge: a failed turn ends with `stopReason: "error"` and an `error` object instead of `refusal`.
+- ACP v2 bridge: `session/close` closes the Amp CLI process and sends the cancelled turn's final updates before responding.
+- Resuming a session with a running or queued turn keeps the live session, so cancel and close still reach the turn.
 
 ### Changed
 
 - The **Reasoning Effort** option lists only the efforts the selected model supports, read from `capabilities.efforts` in `amp plugins show-agent-options --json`. *Default* and agent modes offer only `auto`. Unsupported values return an invalid-params error.
 - Changing the model, the reasoning effort, or the agent mode once the thread exists returns an invalid-params error naming all three. Amp pins the model and effort at creation and keeps the thread's model even when `threads continue` receives another `--mode`.
 - Log a warning when `AMP_ACP_CONTINUE_LATEST` makes the first turn continue an existing thread, so a selected model or effort that Amp then ignores is not silently dropped.
+
+### Added
+
+- ACP v2 bridge: register `session/delete` and advertise `capabilities.session.delete`.
+- ACP v2 bridge: `session/resume` with `replayFrom: { "type": "start" }` replays the full thread history, like v1 `session/load`.
 
 ## 0.13.0 - 2026-11-15
 
