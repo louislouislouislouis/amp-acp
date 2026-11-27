@@ -9,7 +9,7 @@
 - Reject **Model** and **Reasoning Effort** changes while the first prompt is still creating the thread. Only changes after Amp reported the thread ID were rejected, so a change made during that window was accepted while the running turn kept the previous selection, leaving the session state and its saved mapping permanently out of step with the thread.
 - Keep the persisted reasoning effort on `session/load` and `session/resume` when the current model discovery reports a shorter effort list for the model. amp-acp narrowed the saved value to `auto` and then persisted the narrowed value, losing the original choice.
 - ACP v2 bridge: `session/resume` rejects unsupported `replayFrom` cursors with `-32602`, and always sends a `running` or `idle` `state_update` before responding.
-- ACP v2 bridge: a failed turn ends with `stopReason: "error"` and an `error` object instead of `refusal`.
+- ACP v2 bridge: a failed turn ends with `stopReason: "error"` and an `error` object instead of `refusal`, and no longer sends a duplicate error notice.
 - ACP v2 bridge: `session/close` closes the Amp CLI process and sends the cancelled turn's final updates before responding.
 - ACP v2 bridge: `config_option_update` names each option `configId`, not `id`. T3 Code failed to start turns after changing a setting.
 - Resuming a session with a running or queued turn keeps the live session, so cancel and close still reach the turn.
