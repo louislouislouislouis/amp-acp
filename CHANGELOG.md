@@ -8,6 +8,8 @@
 - Stop sending `--model` on continued turns. Amp rejects it on `threads continue` with "The --model flag is not enabled for your account". With a model selected, this broke each Orb turn after the first, and local turns that start a new CLI process, such as after `session/load` or a permission change.
 - Reject **Model** and **Reasoning Effort** changes while the first prompt is still creating the thread. Only changes after Amp reported the thread ID were rejected, so a change made during that window was accepted while the running turn kept the previous selection, leaving the session state and its saved mapping permanently out of step with the thread.
 - Keep the persisted reasoning effort on `session/load` and `session/resume` when the current model discovery reports a shorter effort list for the model. amp-acp narrowed the saved value to `auto` and then persisted the narrowed value, losing the original choice.
+- Drop a session created by `session/new` that never receives a prompt on `session/close` or when the adapter exits (stdin closed, `SIGINT`, or `SIGTERM`), on ACP v1 and the experimental v2 bridge. A client that fails before its first prompt no longer leaves an empty session in `session/list`. Loaded, resumed, and used sessions are kept; `session/set_config_option` alone does not count as use.
+- Stop Amp CLI processes on `session/close` and on exit through the experimental v2 bridge, as v1 already does.
 
 ### Changed
 
