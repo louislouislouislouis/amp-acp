@@ -188,9 +188,11 @@ The **Visibility** config option sets who can see the Amp thread:
 | *Group* | `group` |
 | *Link* | `unlisted`: anyone with the link |
 
-Before the first turn, the value is a creation flag: amp-acp adds `--visibility <value>` to the CLI or SDK call that creates the thread. It never sends the flag when it continues a thread. After the thread exists, a change runs `amp threads share <thread-id> --visibility <value>`. If Amp refuses, the option keeps its old value, amp-acp sends an error notice, and the request fails with Amp's message. *Amp default* cannot be chosen once the thread exists.
+Before the first turn, the value is a creation flag: amp-acp adds `--visibility <value>` to the CLI or SDK call that creates the thread. It never sends the flag when it continues a thread. After the thread exists, a change runs `amp threads share <thread-id> --visibility <value>`. If Amp refuses, the option keeps its old value, amp-acp sends an error notice, and the request fails as invalid params with Amp's message. The same message opens the next turn, because T3 Code only logs config errors. Invalid params also lets T3 Code run the turn instead of failing it. *Amp default* cannot be chosen once the thread exists.
 
-The value is saved with the session. On `session/load`, the visibility in `amp threads export` wins, so a thread shared from ampcode.com shows its real level.
+amp-acp remembers the last value the client asked for. When the client sends that value again, amp-acp leaves the thread as it is. T3 Code re-sends its stored choice each time it configures a session, even after `/share` or ampcode.com changed the thread. Without this check, changing an unrelated option could re-share a private thread.
+
+The value and the last requested value are saved with the session. On `session/load`, the visibility in `amp threads export` wins, so a thread shared from ampcode.com shows its real level.
 
 Three adapter commands answer in the chat without starting an Amp turn:
 

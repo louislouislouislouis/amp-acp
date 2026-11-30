@@ -467,6 +467,10 @@ interface SessionState {
   effort: ReasoningEffort;
   executor: Executor;
   visibility: VisibilitySetting;
+  /** Last visibility the client asked for through the config option. */
+  requestedVisibility?: VisibilitySetting;
+  /** Shown at the start of the next turn; some clients hide config errors. */
+  pendingNote?: string;
   mcpConfig: AmpMcpConfig;
   cwd: string;
   title?: string;
@@ -763,6 +767,9 @@ export class AmpAcpAgent {
       effort: mapping.effort && isReasoningEffort(mapping.effort) ? mapping.effort : 'auto',
       executor: mapping.executor && isExecutor(mapping.executor) ? mapping.executor : 'local',
       visibility: mapping.visibility && isVisibilitySetting(mapping.visibility) ? mapping.visibility : 'default',
+      ...(mapping.requestedVisibility && isVisibilitySetting(mapping.requestedVisibility)
+        ? { requestedVisibility: mapping.requestedVisibility }
+        : {}),
       mcpConfig: convertAcpMcpServersToAmpConfig(params.mcpServers),
       cwd,
       ...(mapping.title ? { title: mapping.title } : {}),
@@ -783,6 +790,7 @@ export class AmpAcpAgent {
       effort: s.effort,
       executor: s.executor,
       ...(s.visibility !== 'default' ? { visibility: s.visibility } : {}),
+      ...(s.requestedVisibility ? { requestedVisibility: s.requestedVisibility } : {}),
       cwd: s.cwd,
       ...(s.title ? { title: s.title } : {}),
       ...(s.updatedAt ? { updatedAt: s.updatedAt } : {}),
@@ -1061,9 +1069,13 @@ export class AmpAcpAgent {
     };
     if (!command) s.steerNextPrompt = false;
     s.active = turn;
-    const run = command
+    const execute = () => command
       ? this.runCollaborationCommand(params.sessionId, s, command, turn)
       : this.executePrompt(params, s, turn);
+    const note = s.pendingNote;
+    delete s.pendingNote;
+    // T3 can merge the note with Amp's first chunk, so end its paragraph.
+    const run = note ? this.sendAgentText(params.sessionId, `${note}\n\n`).then(execute) : execute();
     return run.finally(() => {
       if (s.active === turn) s.active = null;
       // Let the current prompt response reach the client before starting the
@@ -1397,7 +1409,14 @@ export class AmpAcpAgent {
     if (!isVisibilitySetting(value)) {
       throw RequestError.invalidParams(undefined, `Unsupported visibility: ${value}`);
     }
-    if (value === s.visibility) return buildSessionConfigOptions(s);
+    // T3 re-sends its stored choice whenever it configures a session, even
+    // after /share or ampcode.com changed the thread. Only a new choice shares.
+    const repeated = value === s.requestedVisibility;
+    s.requestedVisibility = value;
+    if (value === s.visibility || repeated) {
+      await this.persistSessionQuiet(sessionId, s);
+      return this.publishConfigOptions(sessionId, s);
+    }
     if (!s.threadId) {
       if (s.active && !s.active.local) {
         throw RequestError.invalidParams(undefined, 'Amp is creating this thread. Change its visibility after the turn.');
@@ -1405,25 +1424,32 @@ export class AmpAcpAgent {
       return this.setCreationVisibility(sessionId, s, value);
     }
     if (value === 'default') {
-      throw RequestError.invalidParams(
-        undefined,
+      await this.persistSessionQuiet(sessionId, s);
+      return this.rejectVisibility(
+        sessionId,
+        s,
         'This Amp thread already exists. Choose Private, Workspace, Group, or Link.',
       );
     }
     try {
       await this.shareThread(sessionId, s, s.threadId, value);
     } catch (e) {
+      await this.persistSessionQuiet(sessionId, s);
       const detail = errorDetail(e);
-      await this.sendAdvisory(
-        sessionId,
-        'error',
-        'Could not change thread visibility',
-        `${detail}\nVisibility stays ${VISIBILITY_LABELS[s.visibility]}.`,
-      );
-      await this.publishConfigOptions(sessionId, s);
-      throw RequestError.internalError({ details: detail }, `Could not change thread visibility: ${detail}`);
+      await this.sendAdvisory(sessionId, 'error', 'Could not change thread visibility', detail);
+      return this.rejectVisibility(sessionId, s, `Could not change thread visibility: ${detail}`);
     }
     return buildSessionConfigOptions(s);
+  }
+
+  /**
+   * Rejects with invalid params: T3 then logs a warning and still runs the
+   * turn. Any other error fails the turn and makes T3 start a new Amp thread.
+   */
+  private async rejectVisibility(sessionId: string, s: SessionState, reason: string): Promise<never> {
+    s.pendingNote = `${reason}\n\nVisibility stays ${VISIBILITY_LABELS[s.visibility]}.`;
+    await this.publishConfigOptions(sessionId, s);
+    throw RequestError.invalidParams({ details: reason }, reason);
   }
 
   private async setCreationVisibility(
@@ -1469,6 +1495,11 @@ export class AmpAcpAgent {
         text = await this.multiplayerReply(sessionId, s, command.arg);
         break;
     }
+    await this.sendAgentText(sessionId, text);
+    return { stopReason: turn.cancelled ? 'cancelled' : 'end_turn' };
+  }
+
+  private async sendAgentText(sessionId: string, text: string): Promise<void> {
     try {
       await this.client.sessionUpdate({
         sessionId,
@@ -1479,15 +1510,14 @@ export class AmpAcpAgent {
         },
       });
     } catch (e) {
-      console.error('[acp] failed to send command reply', e);
+      console.error('[acp] failed to send agent text', e);
     }
-    return { stopReason: turn.cancelled ? 'cancelled' : 'end_turn' };
   }
 
   private linkReply(s: SessionState, arg: string | undefined): string {
     if (arg) return 'Usage: /link';
     if (!s.threadId) return NO_THREAD_YET;
-    return `${ampThreadUrl(s.threadId)}\nVisibility: ${VISIBILITY_LABELS[s.visibility]}`;
+    return `${ampThreadUrl(s.threadId)}\n\nVisibility: ${VISIBILITY_LABELS[s.visibility]}`;
   }
 
   private async shareReply(sessionId: string, s: SessionState, arg: string | undefined): Promise<string> {
@@ -1501,9 +1531,9 @@ export class AmpAcpAgent {
     try {
       await this.shareThread(sessionId, s, s.threadId, visibility);
     } catch (e) {
-      return `Could not share the thread: ${errorDetail(e)}\nVisibility stays ${VISIBILITY_LABELS[s.visibility]}.`;
+      return `Could not share the thread: ${errorDetail(e)}\n\nVisibility stays ${VISIBILITY_LABELS[s.visibility]}.`;
     }
-    return `Visibility: ${label}\n${ampThreadUrl(s.threadId)}`;
+    return `Visibility: ${label}\n\n${ampThreadUrl(s.threadId)}`;
   }
 
   private async multiplayerReply(sessionId: string, s: SessionState, arg: string | undefined): Promise<string> {
@@ -1529,7 +1559,7 @@ export class AmpAcpAgent {
     } catch (e) {
       return `Could not change multiplayer: ${errorDetail(e)}`;
     }
-    return `${describeMultiplayer(setting)}\n${ampThreadUrl(s.threadId)}`;
+    return `${describeMultiplayer(setting)}\n\n${ampThreadUrl(s.threadId)}`;
   }
 
   /** Best effort: an unknown visibility lets Amp decide whether multiplayer applies. */

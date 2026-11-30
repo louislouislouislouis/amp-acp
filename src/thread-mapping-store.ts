@@ -28,6 +28,8 @@ export interface AmpThreadMapping {
   updatedAt?: string;
   /** Amp thread visibility; absent leaves new threads to Amp's default. */
   visibility?: string;
+  /** Last visibility the client asked for through the config option. */
+  requestedVisibility?: string;
 }
 
 export interface ThreadMappingStore {
@@ -62,7 +64,7 @@ function validateMapping(value: unknown, expectedSessionId: string): AmpThreadMa
     sessionId: expectedSessionId,
     threadId: mapping.threadId as string | null,
   };
-  for (const field of ['mode', 'model', 'agentMode', 'effort', 'executor', 'cwd', 'title', 'updatedAt', 'visibility'] as const) {
+  for (const field of ['mode', 'model', 'agentMode', 'effort', 'executor', 'cwd', 'title', 'updatedAt', 'visibility', 'requestedVisibility'] as const) {
     const fieldValue = mapping[field];
     if (fieldValue === undefined) continue;
     if (typeof fieldValue !== 'string') {
