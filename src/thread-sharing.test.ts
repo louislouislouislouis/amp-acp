@@ -285,6 +285,11 @@ describe('thread sharing in the ACP agent', () => {
     expect(replies(h.updates)).toEqual([
       note + `\n\n${threadUrl}\n\nVisibility: Amp default`,
     ]);
+
+    // A refused choice is not remembered, so picking it again retries.
+    shareFailure = null;
+    await h.agent.setSessionConfigOption({ sessionId, configId: 'thread-visibility', value: 'group' });
+    expect(h.shares).toEqual([{ threadId, visibility: 'group' }]);
   });
 
   it('ignores a client resending its old choice after /share changed the thread', async () => {
