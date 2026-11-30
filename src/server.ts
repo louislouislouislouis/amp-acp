@@ -1594,7 +1594,6 @@ export class AmpAcpAgent {
     return `${describeMultiplayer(setting)}\n\n${ampThreadUrl(s.threadId)}`;
   }
 
-  /** Best effort: an unknown visibility lets Amp decide whether multiplayer applies. */
   /**
    * Amp drops an impossible `--visibility` without an error, such as Workspace
    * for an Orb thread outside a project. `threads share` then says why.
@@ -1617,6 +1616,7 @@ export class AmpAcpAgent {
     }
   }
 
+  /** Best effort: an unknown visibility lets Amp decide whether multiplayer applies. */
   private async readThreadVisibility(
     sessionId: string,
     s: SessionState,
