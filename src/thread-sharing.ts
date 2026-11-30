@@ -26,11 +26,21 @@ export function isVisibilitySetting(value: string): value is VisibilitySetting {
   return VISIBILITY_SETTINGS.some((candidate) => candidate === value);
 }
 
-/** Maps an exported `meta.visibility` to a setting; Amp's legacy `public` means unlisted. */
+// `amp threads export` reports `thread_workspace_shared` and `public_unlisted`.
+// `thread_group_shared` is unverified: no test account was in a group.
+const EXPORTED_VISIBILITY = new Map<string, AmpThreadVisibility>([
+  ['private', 'private'],
+  ['workspace', 'workspace'],
+  ['thread_workspace_shared', 'workspace'],
+  ['group', 'group'],
+  ['thread_group_shared', 'group'],
+  ['unlisted', 'unlisted'],
+  ['public_unlisted', 'unlisted'],
+  ['public', 'unlisted'],
+]);
+
 export function visibilityFromAmp(value: unknown): AmpThreadVisibility | undefined {
-  if (value === 'public') return 'unlisted';
-  if (typeof value !== 'string' || !isVisibilitySetting(value) || value === 'default') return undefined;
-  return value;
+  return typeof value === 'string' ? EXPORTED_VISIBILITY.get(value) : undefined;
 }
 
 export interface CollaborationCommand {

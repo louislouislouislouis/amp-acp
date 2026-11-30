@@ -1286,6 +1286,9 @@ export class AmpAcpAgent {
         lastUsage = await this.sendUsageUpdate(params.sessionId, turnUsage, lastUsage);
       }
 
+      if (options.visibility && s.threadId && !turn.cancelled) {
+        await this.confirmCreationVisibility(params.sessionId, s, s.threadId, options.visibility);
+      }
       const usage = turnUsage.toAcp();
       return { stopReason: turn.cancelled ? 'cancelled' : stopReason, ...(usage ? { usage } : {}) };
     } catch (err) {
@@ -1592,6 +1595,28 @@ export class AmpAcpAgent {
   }
 
   /** Best effort: an unknown visibility lets Amp decide whether multiplayer applies. */
+  /**
+   * Amp drops an impossible `--visibility` without an error, such as Workspace
+   * for an Orb thread outside a project. `threads share` then says why.
+   */
+  private async confirmCreationVisibility(
+    sessionId: string,
+    s: SessionState,
+    threadId: string,
+    requested: AmpThreadVisibility,
+  ): Promise<void> {
+    const actual = await this.readThreadVisibility(sessionId, s, threadId);
+    if (!actual || actual === requested) return;
+    try {
+      await this.shareThread(sessionId, s, threadId, requested);
+    } catch (e) {
+      await this.sendAgentText(
+        sessionId,
+        `\n\nAmp created the thread as ${VISIBILITY_LABELS[actual]}, not ${VISIBILITY_LABELS[requested]}: ${errorDetail(e)}`,
+      );
+    }
+  }
+
   private async readThreadVisibility(
     sessionId: string,
     s: SessionState,

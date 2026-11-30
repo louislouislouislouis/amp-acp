@@ -62,6 +62,10 @@ describe('collaboration command parsing', () => {
 
   it('reads Amp export visibility values', () => {
     expect(visibilityFromAmp('workspace')).toBe('workspace');
+    expect(visibilityFromAmp('thread_workspace_shared')).toBe('workspace');
+    expect(visibilityFromAmp('public_unlisted')).toBe('unlisted');
+    expect(visibilityFromAmp('private')).toBe('private');
+    expect(visibilityFromAmp('constructor')).toBeUndefined();
     expect(visibilityFromAmp('public')).toBe('unlisted');
     expect(visibilityFromAmp('default')).toBeUndefined();
     expect(visibilityFromAmp('secret')).toBeUndefined();
@@ -188,6 +192,28 @@ describe('thread sharing in the ACP agent', () => {
     expect(h.localRequests.map((request) => request.options.visibility)).toEqual(['workspace', undefined]);
     expect(h.localRequests[1]?.options.continue).toBe(threadId);
     expect(h.shares).toEqual([]);
+  });
+
+  it('checks the visibility Amp gave a new thread and explains a refusal', async () => {
+    const kept = await h.agent.newSession({ cwd: '/tmp/project', mcpServers: [] });
+    await h.agent.setSessionConfigOption({ sessionId: kept.sessionId, configId: 'thread-visibility', value: 'workspace' });
+    exported = { messages: [], visibility: 'thread_workspace_shared' };
+    await h.agent.prompt({ sessionId: kept.sessionId, prompt: text('first') });
+    expect(h.shares).toEqual([]);
+
+    const dropped = await h.agent.newSession({ cwd: '/tmp/project', mcpServers: [] });
+    await h.agent.setSessionConfigOption({ sessionId: dropped.sessionId, configId: 'thread-visibility', value: 'workspace' });
+    exported = { messages: [], visibility: 'private' };
+    shareFailure = new Error('Amp CLI process exited with code 1: Error: This thread is not in a workspace');
+    h.updates.length = 0;
+    await h.agent.prompt({ sessionId: dropped.sessionId, prompt: text('first') });
+
+    expect(replies(h.updates).at(-1)).toBe(
+      '\n\nAmp created the thread as Private, not Workspace: '
+        + 'Amp CLI process exited with code 1: Error: This thread is not in a workspace',
+    );
+    expect(lastVisibility(h.updates)).toBe('private');
+    expect((await h.store.load(dropped.sessionId))?.visibility).toBe('private');
   });
 
   it('shares an existing thread through Amp and persists the result', async () => {
