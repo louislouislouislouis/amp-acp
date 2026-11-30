@@ -441,6 +441,11 @@ interface ActiveTurn {
   steer: boolean;
   /** An adapter command such as `/share`; no Amp process runs. */
   local?: boolean;
+  /**
+   * T3 Code folds every agent message but the last under "Worked for", so
+   * adapter text joins the turn's last message instead of starting one.
+   */
+  lastMessageId?: string;
 }
 
 interface QueuedPrompt {
@@ -1089,13 +1094,11 @@ export class AmpAcpAgent {
     };
     if (!command) s.steerNextPrompt = false;
     s.active = turn;
-    const execute = () => command
-      ? this.runCollaborationCommand(params.sessionId, s, command, turn)
-      : this.executePrompt(params, s, turn);
     const note = s.pendingNote;
     delete s.pendingNote;
-    // T3 can merge the note with Amp's first chunk, so end its paragraph.
-    const run = note ? this.sendAgentText(params.sessionId, `${note}\n\n`).then(execute) : execute();
+    const run = command
+      ? this.runCollaborationCommand(params.sessionId, s, command, turn, note)
+      : this.executePrompt(params, s, turn, note);
     return run.finally(() => {
       if (s.active === turn) s.active = null;
       // Let the current prompt response reach the client before starting the
@@ -1177,6 +1180,7 @@ export class AmpAcpAgent {
     params: PromptRequest,
     s: SessionState,
     turn: ActiveTurn,
+    note?: string,
   ): Promise<PromptResponse> {
     const { textInput, content, hasImages } = preparePrompt(params.prompt);
     if (!s.title) s.title = titleFromPrompt(params.prompt);
@@ -1260,6 +1264,9 @@ export class AmpAcpAgent {
 
         if (message.type === 'assistant' || message.type === 'user') {
           for (const n of toAcpNotifications(message, params.sessionId, s.acpState)) {
+            if (n.update.sessionUpdate === 'agent_message_chunk' && n.update.messageId) {
+              turn.lastMessageId = n.update.messageId;
+            }
             try {
               await this.client.sessionUpdate(n);
             } catch (e) {
@@ -1287,11 +1294,14 @@ export class AmpAcpAgent {
       }
 
       if (options.visibility && s.threadId && !turn.cancelled) {
-        await this.confirmCreationVisibility(params.sessionId, s, s.threadId, options.visibility);
+        await this.confirmCreationVisibility(params.sessionId, s, s.threadId, options.visibility, turn);
       }
+      if (note) await this.sendAgentText(params.sessionId, `\n\n${note}`, turn.lastMessageId);
       const usage = turnUsage.toAcp();
       return { stopReason: turn.cancelled ? 'cancelled' : stopReason, ...(usage ? { usage } : {}) };
     } catch (err) {
+      // The turn never reached its end, so keep the note for the next one.
+      if (note) s.pendingNote ??= note;
       if (turn.cancelled || (err !== executionError && err instanceof Error && (err.name === 'AbortError' || err.message.includes('aborted')))) {
         return { stopReason: 'cancelled' };
       }
@@ -1514,6 +1524,7 @@ export class AmpAcpAgent {
     s: SessionState,
     command: CollaborationCommand,
     turn: ActiveTurn,
+    note?: string,
   ): Promise<PromptResponse> {
     let text: string;
     switch (command.name) {
@@ -1527,17 +1538,17 @@ export class AmpAcpAgent {
         text = await this.multiplayerReply(sessionId, s, command.arg);
         break;
     }
-    await this.sendAgentText(sessionId, text);
+    await this.sendAgentText(sessionId, note ? `${note}\n\n${text}` : text);
     return { stopReason: turn.cancelled ? 'cancelled' : 'end_turn' };
   }
 
-  private async sendAgentText(sessionId: string, text: string): Promise<void> {
+  private async sendAgentText(sessionId: string, text: string, messageId: string = randomUUID()): Promise<void> {
     try {
       await this.client.sessionUpdate({
         sessionId,
         update: {
           sessionUpdate: 'agent_message_chunk',
-          messageId: randomUUID(),
+          messageId,
           content: { type: 'text', text },
         },
       });
@@ -1603,6 +1614,7 @@ export class AmpAcpAgent {
     s: SessionState,
     threadId: string,
     requested: AmpThreadVisibility,
+    turn: ActiveTurn,
   ): Promise<void> {
     const actual = await this.readThreadVisibility(sessionId, s, threadId);
     if (!actual || actual === requested) return;
@@ -1612,6 +1624,7 @@ export class AmpAcpAgent {
       await this.sendAgentText(
         sessionId,
         `\n\nAmp created the thread as ${VISIBILITY_LABELS[actual]}, not ${VISIBILITY_LABELS[requested]}: ${errorDetail(e)}`,
+        turn.lastMessageId,
       );
     }
   }

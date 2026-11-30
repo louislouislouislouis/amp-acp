@@ -22,6 +22,7 @@ import {
 
 const threadId = 'T-01a03c00-e608-7007-8181-5c1cc56757be';
 const threadUrl = `https://ampcode.com/threads/${threadId}`;
+const ampMessageId = 'msg-amp-reply';
 
 const text = (value: string) => [{ type: 'text' as const, text: value }];
 
@@ -90,6 +91,7 @@ function fakeTransport(name: 'cli' | 'sdk', requests: AmpExecutionRequest[]): Am
       requests.push(request);
       return (async function* () {
         yield { type: 'system', subtype: 'init', session_id: threadId };
+        yield { type: 'assistant', message: { id: ampMessageId, content: [{ type: 'text', text: 'Amp reply' }] } };
         yield { type: 'result', subtype: 'success', is_error: false };
       })();
     },
@@ -100,6 +102,17 @@ function replies(updates: SessionNotification['update'][]): string[] {
   return updates.flatMap((update) => (
     update.sessionUpdate === 'agent_message_chunk' && update.content.type === 'text' ? [update.content.text] : []
   ));
+}
+
+/** T3 Code shows only a turn's last agent message, so adapter text must join it. */
+function lastMessage(updates: SessionNotification['update'][]): { id: unknown; text: string } {
+  const chunks = updates.filter((update) => update.sessionUpdate === 'agent_message_chunk');
+  const id = chunks.at(-1)?.messageId;
+  const text = chunks
+    .filter((chunk) => chunk.messageId === id)
+    .map((chunk) => (chunk.content.type === 'text' ? chunk.content.text : ''))
+    .join('');
+  return { id, text };
 }
 
 function lastVisibility(updates: SessionNotification['update'][]): unknown {
@@ -208,10 +221,11 @@ describe('thread sharing in the ACP agent', () => {
     h.updates.length = 0;
     await h.agent.prompt({ sessionId: dropped.sessionId, prompt: text('first') });
 
-    expect(replies(h.updates).at(-1)).toBe(
-      '\n\nAmp created the thread as Private, not Workspace: '
+    expect(lastMessage(h.updates)).toEqual({
+      id: ampMessageId,
+      text: 'Amp reply\n\nAmp created the thread as Private, not Workspace: '
         + 'Amp CLI process exited with code 1: Error: This thread is not in a workspace',
-    );
+    });
     expect(lastVisibility(h.updates)).toBe('private');
     expect((await h.store.load(dropped.sessionId))?.visibility).toBe('private');
   });
@@ -250,17 +264,27 @@ describe('thread sharing in the ACP agent', () => {
     }));
     expect((await h.store.load(sessionId))?.visibility).toBeUndefined();
 
+    const note = 'Could not change thread visibility: Amp CLI process exited with code 1: not allowed'
+      + '\n\nVisibility stays Amp default.';
     h.updates.length = 0;
     await h.agent.prompt({ sessionId, prompt: text('next') });
-    expect(replies(h.updates)[0]).toBe(
-      'Could not change thread visibility: Amp CLI process exited with code 1: not allowed'
-        + '\n\nVisibility stays Amp default.\n\n',
-    );
+    expect(lastMessage(h.updates)).toEqual({ id: ampMessageId, text: `Amp reply\n\n${note}` });
     expect(h.localRequests.at(-1)?.prompt).toBe('next');
 
     h.updates.length = 0;
     await h.agent.prompt({ sessionId, prompt: text('again') });
     expect(replies(h.updates)).not.toContainEqual(expect.stringContaining('Could not change'));
+
+    await expect(h.agent.setSessionConfigOption({
+      sessionId,
+      configId: 'thread-visibility',
+      value: 'group',
+    })).rejects.toMatchObject({ code: -32602 });
+    h.updates.length = 0;
+    await h.agent.prompt({ sessionId, prompt: text('/link') });
+    expect(replies(h.updates)).toEqual([
+      note + `\n\n${threadUrl}\n\nVisibility: Amp default`,
+    ]);
   });
 
   it('ignores a client resending its old choice after /share changed the thread', async () => {
