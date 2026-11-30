@@ -1451,11 +1451,10 @@ export class AmpAcpAgent {
     if (!isVisibilitySetting(value)) {
       throw RequestError.invalidParams(undefined, `Unsupported visibility: ${value}`);
     }
-    // T3 re-sends its stored choice whenever it configures a session, even
-    // after /share or ampcode.com changed the thread. Only a new choice shares.
-    const repeated = value === s.requestedVisibility;
-    s.requestedVisibility = value;
-    if (value === s.visibility || repeated) {
+    // T3 re-sends its stored choice on each session setup, even after /share. Skip a
+    // choice Amp applied; retry a refused one, which may be a fresh pick T3 can't signal.
+    if (value === s.visibility || value === s.requestedVisibility) {
+      s.requestedVisibility = value;
       await this.persistSessionQuiet(sessionId, s);
       return this.publishConfigOptions(sessionId, s);
     }
@@ -1463,10 +1462,10 @@ export class AmpAcpAgent {
       if (s.active && !s.active.local) {
         throw RequestError.invalidParams(undefined, 'Amp is creating this thread. Change its visibility after the turn.');
       }
+      s.requestedVisibility = value;
       return this.setCreationVisibility(sessionId, s, value);
     }
     if (value === 'default') {
-      await this.persistSessionQuiet(sessionId, s);
       return this.rejectVisibility(
         sessionId,
         s,
@@ -1476,11 +1475,12 @@ export class AmpAcpAgent {
     try {
       await this.shareThread(sessionId, s, s.threadId, value);
     } catch (e) {
-      await this.persistSessionQuiet(sessionId, s);
       const detail = errorDetail(e);
       await this.sendAdvisory(sessionId, 'error', 'Could not change thread visibility', detail);
       return this.rejectVisibility(sessionId, s, `Could not change thread visibility: ${detail}`);
     }
+    s.requestedVisibility = value;
+    await this.persistSessionQuiet(sessionId, s);
     return buildSessionConfigOptions(s);
   }
 
