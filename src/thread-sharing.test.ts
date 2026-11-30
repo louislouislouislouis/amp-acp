@@ -209,11 +209,12 @@ describe('thread sharing in the ACP agent', () => {
     const sessionId = await sessionWithThread();
     shareFailure = new Error('Amp CLI process exited with code 1: not allowed');
 
+    // Invalid params lets T3 run the turn instead of failing it.
     await expect(h.agent.setSessionConfigOption({
       sessionId,
       configId: 'thread-visibility',
       value: 'workspace',
-    })).rejects.toThrow('not allowed');
+    })).rejects.toMatchObject({ code: -32602, message: expect.stringContaining('not allowed') });
 
     expect(lastVisibility(h.updates)).toBe('default');
     expect(h.updates).toContainEqual(expect.objectContaining({
@@ -222,6 +223,41 @@ describe('thread sharing in the ACP agent', () => {
       title: 'Could not change thread visibility',
     }));
     expect((await h.store.load(sessionId))?.visibility).toBeUndefined();
+
+    h.updates.length = 0;
+    await h.agent.prompt({ sessionId, prompt: text('next') });
+    expect(replies(h.updates)[0]).toBe(
+      'Could not change thread visibility: Amp CLI process exited with code 1: not allowed'
+        + '\n\nVisibility stays Amp default.\n\n',
+    );
+    expect(h.localRequests.at(-1)?.prompt).toBe('next');
+
+    h.updates.length = 0;
+    await h.agent.prompt({ sessionId, prompt: text('again') });
+    expect(replies(h.updates)).not.toContainEqual(expect.stringContaining('Could not change'));
+  });
+
+  it('ignores a client resending its old choice after /share changed the thread', async () => {
+    const sessionId = await sessionWithThread();
+    await h.agent.setSessionConfigOption({ sessionId, configId: 'thread-visibility', value: 'unlisted' });
+    await h.agent.prompt({ sessionId, prompt: text('/share private') });
+
+    const response = await h.agent.setSessionConfigOption({
+      sessionId,
+      configId: 'thread-visibility',
+      value: 'unlisted',
+    });
+
+    expect(h.shares.map((share) => share.visibility)).toEqual(['unlisted', 'private']);
+    expect(response.configOptions.find((option) => option.id === 'thread-visibility')?.currentValue).toBe('private');
+
+    h.agent.sessions.clear();
+    await h.agent.resumeSession({ sessionId, cwd: '/tmp/project', mcpServers: [] });
+    await h.agent.setSessionConfigOption({ sessionId, configId: 'thread-visibility', value: 'unlisted' });
+    expect(h.shares).toHaveLength(2);
+
+    await h.agent.setSessionConfigOption({ sessionId, configId: 'thread-visibility', value: 'workspace' });
+    expect(h.shares.at(-1)).toEqual({ threadId, visibility: 'workspace' });
   });
 
   it('refuses Amp default once the thread exists', async () => {
@@ -232,7 +268,7 @@ describe('thread sharing in the ACP agent', () => {
       sessionId,
       configId: 'thread-visibility',
       value: 'default',
-    })).rejects.toThrow('already exists');
+    })).rejects.toMatchObject({ code: -32602, message: expect.stringContaining('already exists') });
     expect(h.shares).toEqual([{ threadId, visibility: 'private' }]);
   });
 
@@ -258,7 +294,7 @@ describe('thread sharing in the ACP agent', () => {
     await h.agent.prompt({ sessionId, prompt: text('hello') });
     await h.agent.prompt({ sessionId, prompt: text('/link') });
 
-    expect(replies(h.updates).at(-1)).toBe(`${threadUrl}\nVisibility: Amp default`);
+    expect(replies(h.updates).at(-1)).toBe(`${threadUrl}\n\nVisibility: Amp default`);
     expect(h.localRequests).toHaveLength(1);
   });
 
@@ -268,7 +304,7 @@ describe('thread sharing in the ACP agent', () => {
     await h.agent.prompt({ sessionId, prompt: text('/share link') });
 
     expect(h.shares).toEqual([{ threadId, visibility: 'unlisted' }]);
-    expect(replies(h.updates)).toEqual([`Visibility: Link\n${threadUrl}`]);
+    expect(replies(h.updates)).toEqual([`Visibility: Link\n\n${threadUrl}`]);
     expect(lastVisibility(h.updates)).toBe('unlisted');
     expect(h.localRequests).toHaveLength(1);
   });
@@ -294,7 +330,7 @@ describe('thread sharing in the ACP agent', () => {
 
     expect(replies(h.updates)).toEqual([
       'Unknown visibility "everyone". Use /share private, workspace, group, or link.',
-      'Could not share the thread: Amp CLI process exited with code 1: group not found\nVisibility stays Amp default.',
+      'Could not share the thread: Amp CLI process exited with code 1: group not found\n\nVisibility stays Amp default.',
     ]);
     expect(h.shares).toEqual([]);
   });
@@ -340,8 +376,8 @@ describe('thread sharing in the ACP agent', () => {
       { threadId, setting: { enabled: false } },
     ]);
     expect(replies(h.updates)).toEqual([
-      `Multiplayer is on for 2 hours.\n${threadUrl}`,
-      `Multiplayer is off.\n${threadUrl}`,
+      `Multiplayer is on for 2 hours.\n\n${threadUrl}`,
+      `Multiplayer is off.\n\n${threadUrl}`,
     ]);
     expect(h.orbRequests).toHaveLength(1);
   });

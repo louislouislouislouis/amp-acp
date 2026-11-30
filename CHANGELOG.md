@@ -17,7 +17,7 @@
 
 ### Added
 
-- Add a **Visibility** config option (*Amp default*, *Private*, *Workspace*, *Group*, *Link*). Before the first turn it adds `--visibility` to the call that creates the thread. After, it runs `amp threads share <thread> --visibility <value>`; a refusal keeps the old value and sends an error notice. The value is saved with the session, and `session/load` takes the real visibility from `amp threads export`. *Amp default* sends no flag, so existing sessions behave as before.
+- Add a **Visibility** config option (*Amp default*, *Private*, *Workspace*, *Group*, *Link*). Before the first turn it adds `--visibility` to the call that creates the thread. After, it runs `amp threads share <thread> --visibility <value>`. A refusal keeps the old value, sends an error notice, and repeats Amp's message at the start of the next turn. A client that re-sends its last choice, as T3 Code does when it configures a session, does not re-share the thread. The value is saved with the session, and `session/load` takes the real visibility from `amp threads export`. *Amp default* sends no flag, so existing sessions behave as before.
 - Add `/share [private|workspace|group|link]`, `/link`, and `/multiplayer [on|off|<duration>]`. amp-acp answers them in the chat with the thread URL, without an Amp turn. `/multiplayer` runs `amp threads share multiplayer` and refuses local sessions, missing threads, and private threads.
 
 ## 0.13.0 - 2026-11-15
