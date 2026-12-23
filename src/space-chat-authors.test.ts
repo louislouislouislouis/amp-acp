@@ -2,9 +2,11 @@ import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import type { SessionNotification } from '@agentclientprotocol/sdk';
 import {
   extractMessageAuthorHint,
   formatAuthorLabel,
+  prefixReplayAuthor,
   spaceChatAuthorsEnabled,
   SpaceChatAuthorResolver,
 } from './space-chat-authors.js';
@@ -211,6 +213,66 @@ describe('space-chat-authors helpers', () => {
     expect(formatAuthorLabel(undefined, true)).toBe('You (via Amp)');
     expect(formatAuthorLabel(undefined, false)).toBeUndefined();
     expect(formatAuthorLabel('  **Robert**\nZiegler `<tag>` ', false)).toBe('Robert Ziegler tag');
+  });
+
+  it('prefixes colleague replay chunks without breaking multi-block messages or doubling blank lines', () => {
+    const userText = (text: string, messageId = 'M-1'): SessionNotification => ({
+      sessionId: spaceId,
+      update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text }, messageId },
+    });
+    const userImage = (messageId = 'M-img'): SessionNotification => ({
+      sessionId: spaceId,
+      update: {
+        sessionUpdate: 'user_message_chunk',
+        content: { type: 'image', data: 'AQID', mimeType: 'image/png' },
+        messageId,
+      },
+    });
+    const robert = { name: 'Robert Ziegler', isSelf: false };
+    const louis = { name: 'Louis Lombard', isSelf: true };
+
+    // Colleague single text chunk.
+    expect(prefixReplayAuthor([userText('Can we ship Friday?')], robert)).toEqual([
+      userText('**Robert Ziegler**\n\nCan we ship Friday?'),
+    ]);
+
+    // Current user stays unprefixed.
+    expect(prefixReplayAuthor([userText('Sounds good')], louis)).toEqual([
+      userText('Sounds good'),
+    ]);
+
+    // Unknown author stays unprefixed.
+    expect(prefixReplayAuthor([userText('Unknown')], undefined)).toEqual([
+      userText('Unknown'),
+    ]);
+
+    // Multi-block text: only the first text chunk gets the heading.
+    expect(prefixReplayAuthor([userText('First paragraph\n\n'), userText('Second paragraph')], robert)).toEqual([
+      userText('**Robert Ziegler**\n\nFirst paragraph\n\n'),
+      userText('Second paragraph'),
+    ]);
+
+    // Multi-block image + text: keeps image intact and prefixes the text chunk.
+    expect(prefixReplayAuthor([userImage('M-2'), userText('See screenshot', 'M-2')], robert)).toEqual([
+      userImage('M-2'),
+      userText('**Robert Ziegler**\n\nSee screenshot', 'M-2'),
+    ]);
+
+    // Image-only message: inserts a heading chunk preserving messageId.
+    expect(prefixReplayAuthor([userImage('M-3')], robert)).toEqual([
+      userText('**Robert Ziegler**', 'M-3'),
+      userImage('M-3'),
+    ]);
+
+    // Leading newlines do not create extra blank lines.
+    expect(prefixReplayAuthor([userText('\n\nLeading newlines')], robert)).toEqual([
+      userText('**Robert Ziegler**\n\nLeading newlines'),
+    ]);
+
+    // Already prefixed heading is not duplicated.
+    expect(prefixReplayAuthor([userText('**Robert Ziegler**\n\nAlready headed')], robert)).toEqual([
+      userText('**Robert Ziegler**\n\nAlready headed'),
+    ]);
   });
 });
 
@@ -547,5 +609,120 @@ describe('SpaceChatAuthorResolver', () => {
     expect(combined).not.toContain('ws_secret_token_999');
     expect(combined).not.toContain('secret@example.com');
     expect(combined).not.toContain('Bearer ');
+  });
+
+  it('exposes structured { name, isSelf } via resolveAuthor while keeping resolve() unchanged', async () => {
+    fake = startFakeServer({
+      members: [
+        { userID: louisId, displayName: 'Louis Lombard', username: null },
+        { userID: robertId, displayName: 'Robert Ziegler', username: null },
+      ],
+    });
+    writeToken(fake.baseUrl, jwt(300, louisId));
+
+    const resolver = new SpaceChatAuthorResolver({
+      baseUrl: fake.baseUrl,
+      secretsFile,
+      rivetToken: 'pk_test_secret_rivet',
+    });
+
+    const colleague = await resolver.resolveAuthor(spaceId, { role: 'user', meta: { fromUserID: robertId } } as never, true);
+    const self = await resolver.resolveAuthor(spaceId, { role: 'user', meta: { fromUserID: louisId } } as never, true);
+    expect(colleague).toEqual({ name: 'Robert Ziegler', isSelf: false });
+    expect(self).toEqual({ name: 'Louis Lombard', isSelf: true });
+
+    // resolve() keeps the outside-quote labels unchanged.
+    expect(await resolver.resolve(spaceId, { role: 'user', meta: { fromUserID: robertId } } as never, true)).toBe('Robert Ziegler');
+    expect(await resolver.resolve(spaceId, { role: 'user', meta: { fromUserID: louisId } } as never, true)).toBe('Louis Lombard (via Amp)');
+  });
+
+  it('resolves 50 Space replay messages without N+1 network requests (transcript path)', async () => {
+    const transcriptMessages = Array.from({ length: 50 }, (_, index) => ({
+      protocolMessageID: `M-${index}`,
+      role: 'user',
+      meta: { fromUserID: index % 3 === 0 ? louisId : index % 3 === 1 ? robertId : erikId },
+    }));
+    fake = startFakeServer({ transcriptMessages });
+    writeToken(fake.baseUrl, jwt(300, louisId));
+
+    const resolver = new SpaceChatAuthorResolver({
+      baseUrl: fake.baseUrl,
+      secretsFile,
+      rivetToken: 'pk_test_secret_rivet',
+    });
+
+    const results = await Promise.all(
+      Array.from({ length: 50 }, (_, index) =>
+        resolver.resolveAuthor(spaceId, { role: 'user', protocolMessageID: `M-${index}` }, true)),
+    );
+
+    expect(results[0]).toEqual({ name: 'Louis Lombard', isSelf: true });
+    expect(results[1]).toEqual({ name: 'Robert Ziegler', isSelf: false });
+    expect(results[2]).toEqual({ name: 'Erik Ziegler', isSelf: false });
+    expect(results).toHaveLength(50);
+    expect(fake.rpcs.filter((r) => r.method === 'getThreadInitialTranscriptPage')).toHaveLength(1);
+    expect(fake.rpcs.filter((r) => r.method === 'listWorkspaceMembers')).toHaveLength(1);
+    expect(fake.wsConnections).toBe(0);
+  });
+
+  it('resolves 50 Space replay messages via WS fallback without N+1 connections even with missing IDs', async () => {
+    const spaceChatMessages = Array.from({ length: 45 }, (_, index) => ({
+      messageId: `M-ws-${index}`,
+      author: { type: 'user', userId: index % 2 === 0 ? robertId : louisId },
+      content: [{ type: 'text', text: `Msg ${index}` }],
+    }));
+    fake = startFakeServer({ transcriptMessages: [], spaceChatMessages });
+    writeToken(fake.baseUrl, jwt(300, louisId));
+
+    const resolver = new SpaceChatAuthorResolver({
+      baseUrl: fake.baseUrl,
+      secretsFile,
+      rivetToken: 'pk_test_secret_rivet',
+    });
+
+    const results = await Promise.all(
+      Array.from({ length: 50 }, (_, index) =>
+        resolver.resolveAuthor(spaceId, { role: 'user', protocolMessageID: `M-ws-${index}` }, true)),
+    );
+
+    expect(results[0]).toEqual({ name: 'Robert Ziegler', isSelf: false });
+    expect(results[1]).toEqual({ name: 'Louis Lombard', isSelf: true });
+    expect(results[49]).toBeUndefined();
+    expect(fake.rpcs.filter((r) => r.method === 'getThreadInitialTranscriptPage')).toHaveLength(1);
+    expect(fake.rpcs.filter((r) => r.method === 'listWorkspaceMembers')).toHaveLength(1);
+    expect(fake.wsConnections).toBe(1);
+  });
+
+  it('deduplicates concurrent token refreshes across 50 replay lookups', async () => {
+    const expired = jwt(-60, louisId, 'expired');
+    const fresh = jwt(300, louisId, 'fresh');
+    fake = startFakeServer();
+    writeToken(fake.baseUrl, expired);
+
+    let refreshes = 0;
+    const resolver = new SpaceChatAuthorResolver({
+      baseUrl: fake.baseUrl,
+      secretsFile,
+      rivetToken: 'pk_test_secret_rivet',
+      refreshToken: async () => {
+        refreshes += 1;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        writeToken(fake!.baseUrl, fresh);
+      },
+    });
+
+    const results = await Promise.all(
+      Array.from({ length: 50 }, (_, index) =>
+        resolver.resolveAuthor(spaceId, {
+          role: 'user',
+          protocolMessageID: `M-${index}`,
+          meta: { fromUserID: index % 2 === 0 ? robertId : louisId },
+        } as never, true)),
+    );
+
+    expect(refreshes).toBe(1);
+    expect(results[0]).toEqual({ name: 'Robert Ziegler', isSelf: false });
+    expect(results[1]).toEqual({ name: 'Louis Lombard', isSelf: true });
+    expect(fake.rpcs.map((r) => r.method)).toEqual(['listWorkspaceMembers']);
   });
 });

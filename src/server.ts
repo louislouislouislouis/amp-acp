@@ -90,7 +90,14 @@ import {
 import { findT3McpServer, groupT3Thread, type GroupT3Thread, type T3McpServer } from './t3-groups.js';
 import { quoteOutsideMessage } from './live-follow.js';
 import { postSpaceChatMessage, spaceChatWriteEnabled } from './space-chat.js';
-import { SpaceChatAuthorResolver, type OutsideAuthorLookup } from './space-chat-authors.js';
+import {
+  formatAuthorLabel,
+  prefixReplayAuthor,
+  SpaceChatAuthorResolver,
+  type MessageAuthorLookup,
+  type OutsideAuthorLookup,
+  type ResolvedMessageAuthor,
+} from './space-chat-authors.js';
 import {
   containsClientInstructions,
   DEFAULT_PLUGIN_READY_TIMEOUT_SEC,
@@ -557,7 +564,7 @@ type RenameThread = (
   options?: AmpThreadLifecycleOptions,
 ) => Promise<void>;
 
-interface AmpAcpAgentOptions {
+export interface AmpAcpAgentOptions {
   threadStore?: ThreadMappingStore;
   setThreadArchived?: SetThreadArchived;
   renameThread?: RenameThread;
@@ -576,6 +583,8 @@ interface AmpAcpAgentOptions {
   groupT3Thread?: GroupT3Thread;
   /** Posts to a Space chat (`AMP_ACP_SPACE_CHAT_WRITE=1`); tests pass a stub. */
   postSpaceChat?: (spaceId: string, text: string) => Promise<{ messageId: string }>;
+  /** Resolves `{ name, isSelf }` for human messages; tests pass a stub. */
+  resolveMessageAuthor?: MessageAuthorLookup;
   /** Resolves the author heading for outside messages; tests pass a stub. */
   resolveOutsideAuthor?: OutsideAuthorLookup;
   /** Override system plugin directory used for hidden client instructions; mainly for tests. */
@@ -606,6 +615,7 @@ export class AmpAcpAgent {
   private spaceOfThread = new Map<string, string>();
   private groupThread: GroupT3Thread;
   private postSpaceChat: (spaceId: string, text: string) => Promise<{ messageId: string }>;
+  private messageAuthor: MessageAuthorLookup;
   private outsideAuthor: OutsideAuthorLookup;
   /** Space chat messages this agent posted, per session, so catch-up and live follow skip them. */
   private posted = new Map<string, Set<string>>();
@@ -637,8 +647,12 @@ export class AmpAcpAgent {
     const authorResolver = new SpaceChatAuthorResolver({
       refreshToken: async () => { await this.searchThreads('author:me', 1); },
     });
-    this.outsideAuthor = options.resolveOutsideAuthor ?? ((threadId, message, isSpace) =>
-      authorResolver.resolve(threadId, message, isSpace));
+    this.messageAuthor = options.resolveMessageAuthor ?? ((threadId, message, isSpace) =>
+      authorResolver.resolveAuthor(threadId, message, isSpace));
+    this.outsideAuthor = options.resolveOutsideAuthor ?? (async (threadId, message, isSpace) => {
+      const author = await this.messageAuthor(threadId, message, isSpace);
+      return author ? formatAuthorLabel(author.name, author.isSelf) : undefined;
+    });
     this.hiddenInstructionsPluginDir = options.hiddenInstructionsPluginDir;
   }
 
@@ -772,11 +786,25 @@ export class AmpAcpAgent {
           if (thread.updatedAt) session.updatedAt = thread.updatedAt;
           // A reopen replays history the client does not show again, so only a first load counts it as seen.
           session.seen[threadId] ??= settledLength(thread.messages);
+          const isSpace = spaceIds().includes(threadId);
           const messages = threadId === params.sessionId && shared
-            ? spacePostsAsText(thread.messages, { chat: spaceIds().includes(threadId) })
+            ? spacePostsAsText(thread.messages, { chat: isSpace })
             : thread.messages;
-          for (const notification of historyToNotifications(messages, params.sessionId, state)) {
-            await this.client.sessionUpdate(notification);
+          const entries = messages.map((message, index) => ({
+            raw: thread.messages[index]!,
+            notifications: historyToNotifications([message], params.sessionId, state),
+          }));
+          const authors = shared
+            ? await Promise.all(entries.map(({ raw, notifications }) =>
+              notifications.some((notification) => notification.update.sessionUpdate === 'user_message_chunk')
+                ? this.resolveMessageAuthor(threadId, raw, isSpace)
+                : Promise.resolve(undefined)))
+            : undefined;
+          for (const [index, { notifications }] of entries.entries()) {
+            const annotated = authors ? prefixReplayAuthor(notifications, authors[index]) : notifications;
+            for (const notification of annotated) {
+              await this.client.sessionUpdate(notification);
+            }
           }
         } catch (e) {
           // History replay is best-effort: the thread still continues correctly
@@ -1361,6 +1389,19 @@ export class AmpAcpAgent {
   async markShown(sessionId: string, threadId: string): Promise<void> {
     const s = this.sessions.get(sessionId);
     if (s) await this.markSeen(s, sessionId, threadId);
+  }
+
+  /** Resolves `{ name, isSelf }` for a human message, failing open to undefined. */
+  async resolveMessageAuthor(
+    threadId: string,
+    message: Parameters<MessageAuthorLookup>[1],
+    isSpace: boolean,
+  ): Promise<ResolvedMessageAuthor | undefined> {
+    try {
+      return await this.messageAuthor(threadId, message, isSpace);
+    } catch {
+      return undefined;
+    }
   }
 
   /** Resolves the author heading for an outside human message, failing open to undefined. */

@@ -1,3 +1,4 @@
+import type { SessionNotification } from '@agentclientprotocol/sdk';
 import {
   defaultAmpBaseUrl,
   defaultSecretsFile,
@@ -36,6 +37,18 @@ export interface MessageAuthorHint {
   messageId?: string;
   fromUserId?: string;
 }
+
+export interface ResolvedMessageAuthor {
+  /** Sanitized human display name (or `'You'` when the current user has no resolved name). */
+  name: string;
+  isSelf: boolean;
+}
+
+export type MessageAuthorLookup = (
+  threadId: string,
+  message: ExportedThreadMessage,
+  isSpace: boolean,
+) => Promise<ResolvedMessageAuthor | undefined>;
 
 export type OutsideAuthorLookup = (
   threadId: string,
@@ -158,6 +171,68 @@ export function formatAuthorLabel(name: string | undefined, isCurrentUser: boole
   return undefined;
 }
 
+/**
+ * Prefixes a colleague's replayed `user_message_chunk` with `**<Name>**\n\n`.
+ * Current-user messages (`isSelf`), unknown authors, and non-user updates pass
+ * through unchanged. Multi-block messages are prefixed once on the first text
+ * chunk, without adding extra blank lines or duplicating an existing heading.
+ */
+export function prefixReplayAuthor(
+  notifications: SessionNotification[],
+  author: ResolvedMessageAuthor | undefined,
+): SessionNotification[] {
+  if (!author || author.isSelf) return notifications;
+  const name = sanitizeDisplayName(author.name);
+  if (!name) return notifications;
+  const heading = `**${name}**`;
+
+  const firstTextIndex = notifications.findIndex(
+    (notification) =>
+      notification.update.sessionUpdate === 'user_message_chunk'
+      && notification.update.content.type === 'text'
+      && notification.update.content.text.trim().length > 0,
+  );
+  if (firstTextIndex !== -1) {
+    return notifications.map((notification, index) => {
+      if (index !== firstTextIndex) return notification;
+      const update = notification.update;
+      if (update.sessionUpdate !== 'user_message_chunk' || update.content.type !== 'text') return notification;
+      const trimmedStart = update.content.text.replace(/^\n+/, '');
+      if (trimmedStart === heading || trimmedStart.startsWith(`${heading}\n`)) return notification;
+      return {
+        ...notification,
+        update: {
+          ...update,
+          content: {
+            ...update.content,
+            text: `${heading}\n\n${trimmedStart}`,
+          },
+        },
+      };
+    });
+  }
+
+  const firstUserIndex = notifications.findIndex(
+    (notification) => notification.update.sessionUpdate === 'user_message_chunk',
+  );
+  if (firstUserIndex === -1) return notifications;
+  const firstUser = notifications[firstUserIndex]!;
+  const messageId = 'messageId' in firstUser.update ? firstUser.update.messageId : undefined;
+  const headingNotification: SessionNotification = {
+    sessionId: firstUser.sessionId,
+    update: {
+      sessionUpdate: 'user_message_chunk',
+      content: { type: 'text', text: heading },
+      ...(messageId ? { messageId } : {}),
+    },
+  };
+  return [
+    ...notifications.slice(0, firstUserIndex),
+    headingNotification,
+    ...notifications.slice(firstUserIndex),
+  ];
+}
+
 class HttpStatusError extends Error {
   constructor(readonly status: number, readonly label: string) {
     super(`${label} failed (HTTP ${status})`);
@@ -185,6 +260,8 @@ export class SpaceChatAuthorResolver {
   private readonly unresolvedUsers = new Map<string, number>();
   /** `threadId` -> cooldown-until timestamp after fetch errors */
   private readonly threadCooldownUntil = new Map<string, number>();
+  /** `spaceId` -> cooldown-until timestamp after Space WS/actor errors */
+  private readonly wsCooldownUntil = new Map<string, number>();
 
   private currentUserId: string | undefined;
   private userInfoLoaded = false;
@@ -193,6 +270,7 @@ export class SpaceChatAuthorResolver {
   private authCooldownUntil = 0;
   private membersCooldownUntil = 0;
 
+  private tokenInFlight: Promise<string | undefined> | undefined;
   private readonly transcriptInFlight = new Map<string, Promise<void>>();
   private readonly wsInFlight = new Map<string, Promise<void>>();
   private membersInFlight: Promise<void> | undefined;
@@ -212,10 +290,14 @@ export class SpaceChatAuthorResolver {
   }
 
   /**
-   * Resolves a human-readable heading (e.g. `"Robert Ziegler"` or `"Louis Lombard (via Amp)"`)
-   * for an outside user message, or `undefined` to fall back to the generic label.
+   * Resolves the structured human author (`{ name, isSelf }`) of a message,
+   * or `undefined` when disabled, unauthenticated, unknown, or on any error.
    */
-  async resolve(threadId: string, message: ExportedThreadMessage, isSpace = false): Promise<string | undefined> {
+  async resolveAuthor(
+    threadId: string,
+    message: ExportedThreadMessage,
+    isSpace = false,
+  ): Promise<ResolvedMessageAuthor | undefined> {
     if (!spaceChatAuthorsEnabled(this.env)) return undefined;
     const hint = extractMessageAuthorHint(message);
     if (!hint.fromUserId && !hint.messageId) return undefined;
@@ -223,10 +305,19 @@ export class SpaceChatAuthorResolver {
     try {
       const userId = hint.fromUserId ?? (await this.resolveMessageUserId(threadId, hint.messageId!, isSpace));
       if (!userId) return undefined;
-      return await this.resolveUserLabel(userId);
+      return await this.resolveUserAuthor(userId);
     } catch {
       return undefined;
     }
+  }
+
+  /**
+   * Resolves a human-readable heading (e.g. `"Robert Ziegler"` or `"Louis Lombard (via Amp)"`)
+   * for an outside user message, or `undefined` to fall back to the generic label.
+   */
+  async resolve(threadId: string, message: ExportedThreadMessage, isSpace = false): Promise<string | undefined> {
+    const author = await this.resolveAuthor(threadId, message, isSpace);
+    return author ? formatAuthorLabel(author.name, author.isSelf) : undefined;
   }
 
   private baseUrl(): string {
@@ -253,22 +344,30 @@ export class SpaceChatAuthorResolver {
 
   private async getToken(forceRefresh = false): Promise<string | undefined> {
     if (!forceRefresh && this.now() < this.authCooldownUntil) return undefined;
-    try {
-      const token = await readAmpAccessToken({
-        ...this.options,
-        baseUrl: this.baseUrl(),
-        secretsFile: this.options.secretsFile ?? defaultSecretsFile(),
-        refreshOnlyIfSignedIn: true,
-        forceRefresh,
-      });
-      this.authCooldownUntil = 0;
-      const sub = jwtSubject(token);
-      if (sub) this.currentUserId = sub;
-      return token;
-    } catch {
-      this.authCooldownUntil = this.now() + this.failureCooldownMs;
-      return undefined;
-    }
+    if (!forceRefresh && this.tokenInFlight) return this.tokenInFlight;
+    let promise: Promise<string | undefined> | undefined;
+    promise = (async () => {
+      try {
+        const token = await readAmpAccessToken({
+          ...this.options,
+          baseUrl: this.baseUrl(),
+          secretsFile: this.options.secretsFile ?? defaultSecretsFile(),
+          refreshOnlyIfSignedIn: true,
+          forceRefresh,
+        });
+        this.authCooldownUntil = 0;
+        const sub = jwtSubject(token);
+        if (sub) this.currentUserId = sub;
+        return token;
+      } catch {
+        this.authCooldownUntil = this.now() + this.failureCooldownMs;
+        return undefined;
+      } finally {
+        if (this.tokenInFlight === promise) this.tokenInFlight = undefined;
+      }
+    })();
+    this.tokenInFlight = promise;
+    return promise;
   }
 
   private async internalRpc<T>(method: string, params: Record<string, unknown>): Promise<T | undefined> {
@@ -351,6 +450,7 @@ export class SpaceChatAuthorResolver {
   }
 
   private async fetchSpaceChatSnapshot(spaceId: string): Promise<void> {
+    if (this.now() < (this.wsCooldownUntil.get(spaceId) ?? 0)) return;
     const existing = this.wsInFlight.get(spaceId);
     if (existing) return existing;
 
@@ -372,6 +472,7 @@ export class SpaceChatAuthorResolver {
           this.cacheMessageAuthor(spaceId, entry.messageId, entry.userId);
         }
       } catch (error) {
+        this.wsCooldownUntil.set(spaceId, this.now() + this.failureCooldownMs);
         this.logSafeError('space_chat snapshot', error);
       } finally {
         this.wsInFlight.delete(spaceId);
@@ -444,7 +545,7 @@ export class SpaceChatAuthorResolver {
     });
   }
 
-  private async resolveUserLabel(userId: string): Promise<string | undefined> {
+  private async resolveUserAuthor(userId: string): Promise<ResolvedMessageAuthor | undefined> {
     // Reading the token also extracts `currentUserId` from JWT `sub` at zero network cost.
     if (!this.currentUserId) await this.getToken(false);
 
@@ -473,8 +574,11 @@ export class SpaceChatAuthorResolver {
       }
     }
 
-    const isCurrentUser = this.currentUserId !== undefined && userId === this.currentUserId;
-    return formatAuthorLabel(name, isCurrentUser);
+    const isSelf = this.currentUserId !== undefined && userId === this.currentUserId;
+    const clean = name ? sanitizeDisplayName(name) : '';
+    if (clean) return { name: clean, isSelf };
+    if (isSelf) return { name: 'You', isSelf: true };
+    return undefined;
   }
 
   private async loadWorkspaceMembers(): Promise<void> {

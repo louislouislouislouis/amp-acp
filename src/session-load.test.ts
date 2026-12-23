@@ -243,14 +243,20 @@ describe('AmpAcpAgent session/load', () => {
       ];
     };
 
+    let authorLookups = 0;
     const second = new AmpAcpAgent(capturingClient, createAmpTransport('sdk'), {
       exportThread: fakeExport,
       discoverPluginModes: () => [],
       discoverModels: () => [],
+      resolveMessageAuthor: async () => {
+        authorLookups += 1;
+        return { name: 'Robert Ziegler', isSelf: false };
+      },
     });
     await second.initialize({ protocolVersion: 1, clientCapabilities: {} });
     await second.loadSession({ sessionId: session.sessionId, cwd: '/tmp', mcpServers: [] });
 
+    expect(authorLookups).toBe(0);
     expect(exportedThreads).toEqual(['T-01234567-89ab-cdef-0123-456789abcdef']);
     const kinds = (updates as { update: { sessionUpdate: string } }[]).map((u) => u.update.sessionUpdate);
     expect(kinds).toEqual([
