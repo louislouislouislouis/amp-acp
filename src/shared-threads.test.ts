@@ -383,6 +383,17 @@ describe('Space threads', () => {
     expect(executions).toEqual([]);
   });
 
+  it('still shows on /sync what arrived while the session was closed', async () => {
+    await createAgent().loadSession({ sessionId: theirsId, cwd: '/work', mcpServers: [] });
+    threads[theirsId]!.messages.push({ role: 'assistant', content: [{ type: 'text', text: 'Arrived while closed.' }] });
+
+    const reopened = createAgent();
+    await reopened.loadSession({ sessionId: theirsId, cwd: '/work', mcpServers: [] });
+    updates = [];
+    await reopened.prompt({ sessionId: theirsId, prompt: [{ type: 'text', text: '/sync' }] });
+    expect(texts()).toEqual(['**New in Amp since you last looked**\n\n', 'Arrived while closed.']);
+  });
+
   it('offers the Spaces to a new session and starts its first thread there', async () => {
     const agent = createAgent();
     const session = await agent.newSession({ cwd: '/work', mcpServers: [t3Bridge] });

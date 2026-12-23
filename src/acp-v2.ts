@@ -232,12 +232,15 @@ export class AcpV2Adapter {
     if (!this.live || !threadId) return;
     this.live.follow(sessionId, threadId, {
       update: (update) => this.sendUpdate(sessionId, toAcpV2Update(update as SessionUpdate)),
-      state: (state) => this.sendUpdate(sessionId, {
-        sessionUpdate: 'state_update',
-        state,
-        ...(state === 'idle' ? { stopReason: 'end_turn' } : {}),
-        background: WATCH_BACKGROUND,
-      } as unknown as v2.SessionUpdate),
+      state: async (state) => {
+        await this.sendUpdate(sessionId, {
+          sessionUpdate: 'state_update',
+          state,
+          ...(state === 'idle' ? { stopReason: 'end_turn' } : {}),
+          background: WATCH_BACKGROUND,
+        } as unknown as v2.SessionUpdate);
+        if (state === 'idle') void this.inner.markShown(sessionId, threadId);
+      },
     });
   }
 
