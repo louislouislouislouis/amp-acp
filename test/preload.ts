@@ -6,7 +6,13 @@ import path from 'node:path';
 // Keep test sessions out of the user's real state dir. Spawned binaries inherit it through process.env.
 const stateDir = mkdtempSync(path.join(os.tmpdir(), 'amp-acp-test-state-'));
 process.env.AMP_ACP_STATE_DIR = stateDir;
-afterAll(() => rmSync(stateDir, { recursive: true, force: true }));
+// Nor read the user's Amp plugins, such as an installed hidden-instructions plugin.
+const pluginDir = mkdtempSync(path.join(os.tmpdir(), 'amp-acp-test-plugins-'));
+process.env.AMP_ACP_SYSTEM_PLUGIN_DIR = pluginDir;
+afterAll(() => {
+  rmSync(stateDir, { recursive: true, force: true });
+  rmSync(pluginDir, { recursive: true, force: true });
+});
 
 // Bun drops pending native MessagePort messages while `bun test` awaits a
 // promise, which stalls the ACP SDK's one-message-per-task scheduling. Remove

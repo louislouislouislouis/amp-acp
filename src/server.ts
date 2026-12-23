@@ -1297,13 +1297,15 @@ export class AmpAcpAgent {
         // The client already shows what it posted.
         const fresh = thread.messages.slice(seen, settled)
           .filter((message) => !(message.role === 'user' && posted.has(String(message.protocolMessageID))));
-        if (fresh.length === 0) continue;
         const messages = threadId === sessionId && shared ? spacePostsAsText(fresh, { chat: spaceIds().includes(threadId) }) : fresh;
+        // A Space chat hides most of what Amp stores, so count what is left to show.
+        const notifications = historyToNotifications(messages, sessionId, createAcpConversionState());
+        if (notifications.length === 0) continue;
         if (shown === 0) await this.sendAgentText(sessionId, '**New in Amp since you last looked**\n\n');
-        for (const notification of historyToNotifications(messages, sessionId, createAcpConversionState())) {
+        for (const notification of notifications) {
           await this.client.sessionUpdate({ ...notification, update: quoteOutsideMessage(notification.update) });
         }
-        shown += fresh.length;
+        shown += notifications.length;
       } catch (e) {
         console.error(`[acp] failed to catch up on thread ${threadId}`, e);
       }
@@ -1668,6 +1670,8 @@ export class AmpAcpAgent {
       env[INSTRUCTIONS_ENV_VAR] = await this.hiddenInstructionsStore.write(params.sessionId, split.hiddenInstructions ?? '');
       pluginReadyTimeout = DEFAULT_PLUGIN_READY_TIMEOUT_SEC;
     }
+    // A cancel during the waits above came before the transport could listen for it.
+    if (turn.controller.signal.aborted) return { stopReason: 'cancelled' };
 
     if (transport.name === 'cli') s.processStarted = true;
     // Effort needs a model, and explicit models always run through the CLI.

@@ -73,6 +73,27 @@ describe('shared thread helpers', () => {
     ]);
   });
 
+  it('keeps only posts by people in a Space chat, not worker reports or setup messages', () => {
+    const messages = [
+      { role: 'user', content: [{ type: 'text', text: 'The user just created this Space.', hidden: true }] },
+      { role: 'user', content: [
+        { type: 'text', text: 'Can we ship on Friday?' },
+        { type: 'text', text: '<post id="M-0000000000000000000002" />', hidden: true },
+      ] },
+      { role: 'user', content: [
+        { type: 'text', text: 'Worker report from https://ampcode.com/threads/T-1: A person wrote to the worker.' },
+        { type: 'text', text: 'Sent by thread `T-1` titled "Fix"', hidden: true },
+      ] },
+      { role: 'user', content: [{ type: 'tool_result', toolUseID: 'TU-post', run: { status: 'done' } }] },
+    ];
+    expect(spacePostsAsText(messages, { chat: true }).map((message) => message.content)).toEqual([
+      [],
+      [{ type: 'text', text: 'Can we ship on Friday?' }],
+      [],
+      [],
+    ]);
+  });
+
   it('keeps only the posts of a Space chat agent', () => {
     const messages = [{ role: 'assistant', content: [
       { type: 'text', text: 'Posted the draft.' },
@@ -431,6 +452,23 @@ describe('Space threads', () => {
     await agent.prompt({ sessionId: spaceId, prompt: [{ type: 'text', text: '/sync' }] });
     expect(texts()).toEqual(['**New in Amp since you last looked**\n\n', 'Hi Louis.']);
     expect(posts).toHaveLength(1);
+  });
+
+  it('says nothing is new on /sync when only worker reports arrived in the Space chat', async () => {
+    const agent = createAgent();
+    await agent.loadSession({ sessionId: spaceId, cwd: '/work', mcpServers: [] });
+    threads[spaceId]!.messages.push(
+      { role: 'user', content: [
+        { type: 'text', text: 'Worker report from https://ampcode.com/threads/T-1: A person wrote to the worker.' },
+        { type: 'text', text: 'Sent by thread `T-1`', hidden: true },
+      ] },
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'status-1', name: 'set_thread_status', input: { status: 'Read report' } }] },
+      { role: 'user', content: [{ type: 'tool_result', toolUseID: 'status-1', run: { status: 'done' } }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'Noted the report.' }] },
+    );
+    updates = [];
+    await agent.prompt({ sessionId: spaceId, prompt: [{ type: 'text', text: '/sync' }] });
+    expect(texts()).toEqual(['Nothing new in Amp since you last looked.']);
   });
 
   it('does not post commands or images in the Space chat', async () => {
