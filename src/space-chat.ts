@@ -41,38 +41,75 @@ export function newSpaceMessageId(): string {
   return `M-${id}`;
 }
 
-function defaultSecretsFile(): string {
+export function defaultAmpBaseUrl(baseUrl?: string): string {
+  return (baseUrl ?? process.env.AMP_URL ?? 'https://ampcode.com').replace(/\/$/, '');
+}
+
+export function defaultSecretsFile(): string {
   const data = process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share');
   return path.join(data, 'amp', 'secrets.json');
 }
 
-function expiresAt(jwt: string): number | undefined {
+function decodeJwtPayload(jwt: string): Record<string, unknown> | undefined {
   try {
-    const payload = JSON.parse(Buffer.from(jwt.split('.')[1] ?? '', 'base64url').toString('utf8')) as { exp?: unknown };
-    return typeof payload.exp === 'number' ? payload.exp * 1000 : undefined;
+    const parsed: unknown = JSON.parse(Buffer.from(jwt.split('.')[1] ?? '', 'base64url').toString('utf8'));
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function expiresAt(jwt: string): number | undefined {
+  const exp = decodeJwtPayload(jwt)?.exp;
+  return typeof exp === 'number' ? exp * 1000 : undefined;
+}
+
+/** Subject claim (`user_...`) from an Amp CLI JWT, when present. */
+export function jwtSubject(jwt: string): string | undefined {
+  const sub = decodeJwtPayload(jwt)?.sub;
+  return typeof sub === 'string' && sub.trim() ? sub.trim() : undefined;
+}
+
+function readSecrets(secretsFile: string): Record<string, unknown> | undefined {
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(secretsFile, 'utf8'));
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : undefined;
   } catch {
     return undefined;
   }
 }
 
 function storedToken(secretsFile: string, baseUrl: string): string | undefined {
-  try {
-    const secrets = JSON.parse(fs.readFileSync(secretsFile, 'utf8')) as Record<string, unknown>;
-    const token = secrets[`apiKey@${baseUrl}/`];
-    return typeof token === 'string' && token ? token : undefined;
-  } catch {
-    return undefined;
-  }
+  const token = readSecrets(secretsFile)?.[`apiKey@${baseUrl}/`];
+  return typeof token === 'string' && token ? token : undefined;
+}
+
+function hasStoredSignIn(secretsFile: string, baseUrl: string): boolean {
+  const secrets = readSecrets(secretsFile);
+  if (!secrets) return false;
+  if (typeof secrets[`apiKey@${baseUrl}/`] === 'string') return true;
+  return Object.keys(secrets).some((key) => key.startsWith('oauth-refresh-token@'));
 }
 
 const fresh = (token: string) => (expiresAt(token) ?? Infinity) > Date.now() + 60_000;
 
+export interface AccessTokenOptions extends SpaceChatOptions {
+  /** Skip calling `refreshToken` when no Amp CLI sign-in is stored (for best-effort lookups). */
+  refreshOnlyIfSignedIn?: boolean;
+  /** Force a refresh even if the stored token has not expired yet (e.g. after HTTP 401). */
+  forceRefresh?: boolean;
+}
+
 /** The Amp CLI keeps a short-lived access token in its secrets file and refreshes it on use. */
-async function accessToken(options: Required<Pick<SpaceChatOptions, 'baseUrl' | 'secretsFile'>> & SpaceChatOptions): Promise<string> {
-  let token = storedToken(options.secretsFile, options.baseUrl);
-  if ((!token || !fresh(token)) && options.refreshToken) {
-    await options.refreshToken();
-    token = storedToken(options.secretsFile, options.baseUrl);
+export async function readAmpAccessToken(options: AccessTokenOptions = {}): Promise<string> {
+  const baseUrl = defaultAmpBaseUrl(options.baseUrl);
+  const secretsFile = options.secretsFile ?? defaultSecretsFile();
+  let token = storedToken(secretsFile, baseUrl);
+  const needsRefresh = options.forceRefresh || !token || !fresh(token);
+  const canRefresh = options.refreshToken && (!options.refreshOnlyIfSignedIn || hasStoredSignIn(secretsFile, baseUrl));
+  if (needsRefresh && canRefresh) {
+    await options.refreshToken!();
+    token = storedToken(secretsFile, baseUrl);
   }
   if (token && fresh(token)) return token;
   if (!token && process.env.AMP_API_KEY) return process.env.AMP_API_KEY;
@@ -82,7 +119,9 @@ async function accessToken(options: Required<Pick<SpaceChatOptions, 'baseUrl' | 
 let cachedRivetToken: string | undefined;
 
 /** The web and desktop apps ship this publishable key; the CLI binary carries it too. */
-function rivetToken(): string {
+export function resolveRivetToken(explicit?: string): string {
+  const fromExplicit = explicit?.trim();
+  if (fromExplicit) return fromExplicit;
   const fromEnv = process.env.AMP_RIVET_TOKEN?.trim();
   if (fromEnv) return fromEnv;
   if (cachedRivetToken) return cachedRivetToken;
@@ -103,20 +142,47 @@ function rivetToken(): string {
   throw new SpaceChatError('Could not find the Amp realtime key in the Amp CLI binary. Set AMP_RIVET_TOKEN.');
 }
 
-async function threadActorToken(baseUrl: string, token: string, spaceId: string): Promise<string> {
+export interface ThreadActorCredentials {
+  wsToken: string;
+  userId?: string;
+  ownerUserId?: string;
+  capability?: string;
+}
+
+export async function fetchThreadActorToken(
+  baseUrl: string,
+  token: string,
+  spaceId: string,
+  capabilities: readonly string[] = ['contribute', 'write'],
+  options: { fetcher?: typeof fetch; signal?: AbortSignal } = {},
+): Promise<ThreadActorCredentials> {
+  const fetcher = options.fetcher ?? fetch;
   let status = 0;
   // `contribute` is what members of a shared Space get; owners may need `write`.
-  for (const capability of ['contribute', 'write']) {
+  for (const capability of capabilities) {
     const url = `${baseUrl}/api/thread-actors?threadId=${encodeURIComponent(spaceId)}&capability=${capability}`;
-    const response = await fetch(url, {
+    const response = await fetcher(url, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ threadId: spaceId, capability }),
+      ...(options.signal ? { signal: options.signal } : {}),
     });
     status = response.status;
     if (response.ok) {
-      const body = await response.json() as { wsToken?: unknown };
-      if (typeof body.wsToken === 'string' && body.wsToken) return body.wsToken;
+      const body = await response.json() as {
+        wsToken?: unknown;
+        userId?: unknown;
+        ownerUserId?: unknown;
+        capability?: unknown;
+      };
+      if (typeof body.wsToken === 'string' && body.wsToken) {
+        return {
+          wsToken: body.wsToken,
+          ...(typeof body.userId === 'string' && body.userId ? { userId: body.userId } : {}),
+          ...(typeof body.ownerUserId === 'string' && body.ownerUserId ? { ownerUserId: body.ownerUserId } : {}),
+          ...(typeof body.capability === 'string' && body.capability ? { capability: body.capability } : {}),
+        };
+      }
       throw new SpaceChatError('Amp answered without a realtime token.');
     }
     await response.body?.cancel();
@@ -130,10 +196,10 @@ async function threadActorToken(baseUrl: string, token: string, spaceId: string)
 
 /** Posts one text message to a Space chat and resolves once Amp acknowledges it. */
 export async function postSpaceChatMessage(spaceId: string, text: string, options: SpaceChatOptions = {}): Promise<{ messageId: string }> {
-  const baseUrl = (options.baseUrl ?? process.env.AMP_URL ?? 'https://ampcode.com').replace(/\/$/, '');
-  const token = await accessToken({ ...options, baseUrl, secretsFile: options.secretsFile ?? defaultSecretsFile() });
-  const rvtToken = options.rivetToken ?? rivetToken();
-  const wsToken = await threadActorToken(baseUrl, token, spaceId);
+  const baseUrl = defaultAmpBaseUrl(options.baseUrl);
+  const token = await readAmpAccessToken({ ...options, baseUrl });
+  const rvtToken = resolveRivetToken(options.rivetToken);
+  const { wsToken } = await fetchThreadActorToken(baseUrl, token, spaceId, ['contribute', 'write']);
 
   const query = new URLSearchParams({
     'rvt-namespace': 'default',

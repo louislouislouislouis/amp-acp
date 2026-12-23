@@ -231,9 +231,11 @@ export class AcpV2Adapter {
     // A session over a shared thread or a Space follows that thread until it continues in a thread of its own.
     const threadId = this.inner.sessions.get(sessionId)?.threadId ?? (isAmpThreadId(sessionId) ? sessionId : undefined);
     if (!this.live || !threadId) return;
+    const isSpace = spaceIds().includes(threadId);
     this.live.follow(sessionId, threadId, {
       // As in catch-up: a shared thread followed under its own ID may be a Space chat.
-      ...(threadId === sessionId ? { view: spaceChatView(spaceIds().includes(threadId)) } : {}),
+      ...(threadId === sessionId ? { view: spaceChatView(isSpace) } : {}),
+      author: (message) => this.inner.resolveOutsideAuthor(threadId, message, isSpace),
       update: (update) => this.sendUpdate(sessionId, toAcpV2Update(update as SessionUpdate)),
       state: async (state) => {
         await this.sendUpdate(sessionId, {

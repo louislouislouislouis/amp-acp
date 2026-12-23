@@ -296,7 +296,10 @@ describe('Space threads', () => {
     };
   }
 
-  function createAgent(owned = new Set([mineId])) {
+  function createAgent(
+    owned = new Set([mineId]),
+    resolveOutsideAuthor: (threadId: string, message: { protocolMessageID?: unknown }, isSpace: boolean) => Promise<string | undefined> = async () => undefined,
+  ) {
     const client = {
       sessionUpdate: async (notification: SessionNotification) => { updates.push(notification); },
       notify: async () => {},
@@ -322,6 +325,7 @@ describe('Space threads', () => {
         posts.push({ spaceId, text });
         return { messageId: 'M-0000000000000000000001' };
       },
+      resolveOutsideAuthor,
     });
   }
 
@@ -504,6 +508,50 @@ describe('Space threads', () => {
     await agent.prompt({ sessionId: theirsId, prompt: [{ type: 'text', text: '/sync' }] });
     expect(texts()).toEqual(['Nothing new in Amp since you last looked.']);
     expect(executions).toEqual([]);
+  });
+
+  it('shows resolved author names on /sync in a Space chat and falls back when unresolved', async () => {
+    const authors: Record<string, string> = {
+      'M-rob': 'Robert Ziegler',
+      'M-louis': 'Louis Lombard (via Amp)',
+    };
+    const seenCalls: { threadId: string; id: unknown; isSpace: boolean }[] = [];
+    const agent = createAgent(new Set([mineId]), async (threadId, message, isSpace) => {
+      seenCalls.push({ threadId, id: message.protocolMessageID, isSpace });
+      if (message.protocolMessageID === 'M-err') throw new Error('lookup failed');
+      return authors[String(message.protocolMessageID)];
+    });
+    await agent.loadSession({ sessionId: spaceId, cwd: '/work', mcpServers: [] });
+    threads[spaceId]!.messages.push(
+      {
+        role: 'user',
+        protocolMessageID: 'M-rob',
+        content: [{ type: 'text', text: 'Check the pilot' }, { type: 'text', text: '<post id="M-rob" />', hidden: true }],
+      },
+      {
+        role: 'user',
+        protocolMessageID: 'M-louis',
+        content: [{ type: 'text', text: 'On it' }, { type: 'text', text: '<post id="M-louis" />', hidden: true }],
+      },
+      {
+        role: 'user',
+        protocolMessageID: 'M-err',
+        content: [{ type: 'text', text: 'Unknown sender' }, { type: 'text', text: '<post id="M-err" />', hidden: true }],
+      },
+    );
+    updates = [];
+    await agent.prompt({ sessionId: spaceId, prompt: [{ type: 'text', text: '/sync' }] });
+    expect(seenCalls).toEqual([
+      { threadId: spaceId, id: 'M-rob', isSpace: true },
+      { threadId: spaceId, id: 'M-louis', isSpace: true },
+      { threadId: spaceId, id: 'M-err', isSpace: true },
+    ]);
+    expect(texts()).toEqual([
+      '**New in Amp since you last looked**\n\n',
+      '> **Robert Ziegler**\n>\n> Check the pilot\n\n',
+      '> **Louis Lombard (via Amp)**\n>\n> On it\n\n',
+      '> **Sent to Amp outside this app**\n>\n> Unknown sender\n\n',
+    ]);
   });
 
   it('still shows on /sync what arrived while the session was closed', async () => {
