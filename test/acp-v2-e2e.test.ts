@@ -209,6 +209,46 @@ describe('ACP v2 adapter', () => {
     }
   }, 20_000);
 
+  it('replays history, user messages included, when a client resumes from the start', async () => {
+    const threadFile = path.join(fixtureDir, 'replay-thread.json');
+    const threadId = 'T-01a03c00-e608-7007-8181-5c1cc56757be';
+    const message = (id: string, role: string, text: string) => ({ protocolMessageID: id, role, content: [{ type: 'text', text }] });
+    await writeFile(threadFile, JSON.stringify({ id: threadId, title: 'Replayed', messages: [message('m1', 'user', 'hello there'), message('m2', 'assistant', 'hi back')] }));
+    const stateDir = path.join(fixtureDir, 'replay-state');
+    const first = startClient(stateDir, { FAKE_THREAD_FILE: threadFile });
+    let sessionId: unknown;
+    try {
+      first.send(1, 'initialize', { protocolVersion: 2, info: { name: 'v2-replay', version: '0.0.0' }, capabilities: {} });
+      await first.waitFor((entry) => entry.id === 1);
+      first.send(2, 'session/new', { cwd: fixtureDir, mcpServers: [] });
+      sessionId = (await first.waitFor((entry) => entry.id === 2)).result?.sessionId;
+      first.send(3, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: 'hello' }] });
+      await first.waitFor((entry) => entry.method === 'session/update' && (entry.params?.update as { state?: string }).state === 'idle');
+    } finally {
+      await stopProcess(first.process);
+    }
+
+    const { process, messages, send, waitFor } = startClient(stateDir, { FAKE_THREAD_FILE: threadFile });
+    try {
+      send(1, 'initialize', { protocolVersion: 2, info: { name: 'v2-replay', version: '0.0.0' }, capabilities: {} });
+      await waitFor((entry) => entry.id === 1);
+      send(2, 'session/resume', { sessionId, cwd: fixtureDir, mcpServers: [], replayFrom: { type: 'start' } });
+      const response = await waitFor((entry) => entry.id === 2);
+      const before = messages.slice(0, messages.indexOf(response))
+        .filter((entry) => entry.method === 'session/update')
+        .map((entry) => entry.params?.update as { sessionUpdate: string; state?: string; content?: { text?: string } })
+        .filter((update) => ['user_message_chunk', 'agent_message_chunk', 'state_update'].includes(update.sessionUpdate));
+      expect(before.map((update) => `${update.sessionUpdate}:${update.state ?? update.content?.text}`)).toEqual([
+        'user_message_chunk:hello there',
+        'agent_message_chunk:hi back',
+        'state_update:idle',
+      ]);
+      expect(response.error).toBeUndefined();
+    } finally {
+      await stopProcess(process);
+    }
+  }, 20_000);
+
   it('rejects embedded binary resources before acknowledging a turn', async () => {
     const { process, messages, send, waitFor } = startClient(path.join(fixtureDir, 'binary-resource-state'));
     try {

@@ -13,6 +13,8 @@ export interface ExportedThread {
   messages: ExportedThreadMessage[];
   title?: string;
   updatedAt?: string;
+  /** Amp's `meta.executorType`: `local-client`, `sandbox` (orb), or `virtual` (Space). */
+  executorType?: string;
 }
 
 export type ThreadHistoryExporter = (
@@ -26,6 +28,7 @@ function normalizeExport(value: ExportedThreadMessage[] | ExportedThread): Expor
     messages: Array.isArray(value.messages) ? value.messages : [],
     ...(typeof value.title === 'string' ? { title: value.title } : {}),
     ...(typeof value.updatedAt === 'string' ? { updatedAt: value.updatedAt } : {}),
+    ...(typeof value.executorType === 'string' ? { executorType: value.executorType } : {}),
   };
 }
 
@@ -56,11 +59,13 @@ export const exportThreadHistory: ThreadHistoryExporter = (threadId, cwd) => {
           messages?: ExportedThreadMessage[];
           title?: unknown;
           updatedAt?: unknown;
+          meta?: { executorType?: unknown };
         };
         resolve({
           messages: Array.isArray(thread.messages) ? thread.messages : [],
           ...(typeof thread.title === 'string' ? { title: thread.title } : {}),
           ...(typeof thread.updatedAt === 'string' ? { updatedAt: thread.updatedAt } : {}),
+          ...(typeof thread.meta?.executorType === 'string' ? { executorType: thread.meta.executorType } : {}),
         });
       } catch (e) {
         reject(new Error(`failed to parse amp threads export output: ${e}`));
@@ -104,10 +109,13 @@ export async function exportThreadMessages(
   return thread.messages;
 }
 
-/** Rewrite native tool results into the stream-JSON content shape. */
+/** Rewrite native tool results into the stream-JSON content shape, dropping hidden plugin blocks. */
 export function toStreamContent(content: unknown): unknown {
   return Array.isArray(content)
     ? content.flatMap((block: unknown) => {
+      if (typeof block === 'object' && block !== null && 'hidden' in block && block.hidden === true) {
+        return [];
+      }
       if (
         !block || typeof block !== 'object' ||
         !('type' in block) || block.type !== 'tool_result' || !('toolUseID' in block)

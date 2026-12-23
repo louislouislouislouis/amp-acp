@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import type { SessionUpdate } from '@agentclientprotocol/sdk';
+import { ThreadEventsError, type ThreadEvent } from './amp-events.js';
 import { createAcpConversionState } from './to-acp.js';
 import { historyToNotifications, type ExportedThreadMessage } from './thread-history.js';
 
@@ -24,6 +25,8 @@ export interface FollowSource {
 export interface FollowSink {
   update(update: SessionUpdate): Promise<void>;
   state(state: FollowState): Promise<void>;
+  /** Rewrites messages before they are shown, such as a Space's posts. */
+  view?(messages: ExportedThreadMessage[]): ExportedThreadMessage[];
 }
 
 const TERMINAL_RUN_STATUS = new Set(['done', 'error', 'cancelled', 'rejected-by-user']);
@@ -105,6 +108,14 @@ export class ThreadFollower {
     this.nextReadAt = 0;
   }
 
+  skip(messageId: string): void {
+    this.seen.add(messageId);
+  }
+
+  private shown(message: ExportedThreadMessage): ExportedThreadMessage[] {
+    return this.sink.view ? this.sink.view([message]) : [message];
+  }
+
   async tick(marker: string | undefined): Promise<void> {
     if (this.ownTurn || marker === undefined) return;
     const pending = this.open !== 'idle' || this.settling || !this.baselined;
@@ -165,7 +176,7 @@ export class ThreadFollower {
         return [{ ...block, run: { status: 'done', result: typeof error === 'string' ? error : JSON.stringify(error) } }];
       });
       if (content.length === 0) continue;
-      for (const notification of historyToNotifications([{ ...message, content }], '', this.conversion)) {
+      for (const notification of historyToNotifications(this.shown({ ...message, content }), '', this.conversion)) {
         updates.push(quoteOutsideMessage(notification.update));
       }
     }
@@ -259,5 +270,154 @@ export class LiveFollow {
       this.timer = undefined;
       this.schedule();
     }
+  }
+}
+
+/** What a session's follower exposes to the turn code. */
+export interface Follower {
+  readonly threadId: string;
+  beginOwnTurn(): void;
+  endOwnTurn(): void;
+  /** The client sent this message itself and shows it already. */
+  skip(messageId: string): void;
+}
+
+export interface Follow {
+  follow(sessionId: string, threadId: string, sink: FollowSink): Follower;
+  get(sessionId: string): Follower | undefined;
+  stop(sessionId: string): void;
+}
+
+/** The part of the API client a stream follower needs. */
+export interface ThreadEventSource {
+  eventCursor(threadId: string, signal?: AbortSignal): Promise<number>;
+  events(threadId: string, options: { cursor?: number; signal: AbortSignal }): AsyncIterable<ThreadEvent>;
+}
+
+const isUnfinished = (content: unknown[]) =>
+  content.some((block) => (block as { blockState?: string }).blockState !== undefined && (block as { blockState?: string }).blockState !== 'complete');
+
+/** Follows one thread through its event stream, from now on. */
+export class StreamFollower implements Follower {
+  private readonly controller = new AbortController();
+  private readonly seen = new Set<string>();
+  private readonly seenResults = new Set<string>();
+  private conversion = createAcpConversionState();
+  private open: FollowState = 'idle';
+  private ownTurn = false;
+  /** Messages from before this time came from the client's own turn, which streamed them already. */
+  private cutoff = 0;
+
+  constructor(
+    readonly threadId: string,
+    private readonly source: ThreadEventSource,
+    private readonly sink: FollowSink,
+    private readonly onNoStream: () => void,
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  beginOwnTurn(): void {
+    this.ownTurn = true;
+    this.open = 'idle';
+  }
+
+  endOwnTurn(): void {
+    this.ownTurn = false;
+    this.cutoff = this.now();
+  }
+
+  skip(messageId: string): void {
+    this.seen.add(messageId);
+  }
+
+  private shown(message: ExportedThreadMessage): ExportedThreadMessage[] {
+    return this.sink.view ? this.sink.view([message]) : [message];
+  }
+
+  stop(): void {
+    this.controller.abort();
+  }
+
+  async run(): Promise<void> {
+    const signal = this.controller.signal;
+    try {
+      const cursor = await this.source.eventCursor(this.threadId, signal);
+      for await (const event of this.source.events(this.threadId, { cursor, signal })) await this.handle(event);
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error instanceof ThreadEventsError && error.status === 404) {
+        this.onNoStream();
+        return;
+      }
+      console.error(`[acp-follow] stopped following ${this.threadId}`, error);
+    }
+  }
+
+  private async handle(event: ThreadEvent): Promise<void> {
+    if (event.type === 'agent_state') {
+      if (this.ownTurn) return;
+      const state = classifyAgentState(event.state);
+      if (state === this.open) return;
+      this.open = state;
+      await this.sink.state(state);
+      return;
+    }
+    if (event.type !== 'message') return;
+    const message = event.message;
+    if (message.role === 'info' || !Array.isArray(message.content) || isUnfinished(message.content)) return;
+    const fresh = !this.seen.has(message.messageID);
+    this.seen.add(message.messageID);
+    const content = (message.content as Block[]).filter((block) => {
+      if (block.type !== 'tool_result') return fresh;
+      if (!block.toolUseID || this.seenResults.has(block.toolUseID)) return false;
+      this.seenResults.add(block.toolUseID);
+      return true;
+    });
+    const created = message.createdAt ? Date.parse(message.createdAt) : NaN;
+    if (this.ownTurn || content.length === 0 || created < this.cutoff) return;
+    if (this.open === 'idle') {
+      this.open = 'running';
+      await this.sink.state('running');
+    }
+    for (const notification of historyToNotifications(this.shown({ ...message, content }), '', this.conversion)) {
+      await this.sink.update(quoteOutsideMessage(notification.update));
+    }
+  }
+}
+
+/**
+ * Follows threads through Amp's event stream (`AMP_ACP_API_TOKEN_FILE`), and
+ * falls back to polling for threads that have none, such as local threads.
+ */
+export class StreamLiveFollow implements Follow {
+  private readonly streams = new Map<string, StreamFollower>();
+
+  constructor(
+    private readonly source: ThreadEventSource,
+    private readonly fallback: Follow = new LiveFollow(),
+  ) {}
+
+  get(sessionId: string): Follower | undefined {
+    return this.streams.get(sessionId) ?? this.fallback.get(sessionId);
+  }
+
+  follow(sessionId: string, threadId: string, sink: FollowSink): Follower {
+    const existing = this.get(sessionId);
+    if (existing?.threadId === threadId) return existing;
+    this.stop(sessionId);
+    const follower = new StreamFollower(threadId, this.source, sink, () => {
+      if (this.streams.get(sessionId) !== follower) return;
+      this.streams.delete(sessionId);
+      this.fallback.follow(sessionId, threadId, sink);
+    });
+    this.streams.set(sessionId, follower);
+    void follower.run();
+    return follower;
+  }
+
+  stop(sessionId: string): void {
+    this.streams.get(sessionId)?.stop();
+    this.streams.delete(sessionId);
+    this.fallback.stop(sessionId);
   }
 }

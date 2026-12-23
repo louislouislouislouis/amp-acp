@@ -13,6 +13,7 @@ import { spawnSync } from 'node:child_process';
 import { runAcp } from './run-acp.js';
 import { runAcpV2 } from './run-acp-v2.js';
 import { isCompiledBinary } from './amp-transport.js';
+import { installHiddenInstructionsPlugin } from './hidden-instructions.js';
 
 const AMP_CLI_NATIVE_PACKAGES: Partial<Record<NodeJS.Platform, Partial<Record<string, { pkg: string; bin: string }>>>> = {
   darwin: {
@@ -169,6 +170,10 @@ async function setup(): Promise<void> {
 
 if (process.argv.includes('--setup')) {
   await setup();
+} else if (process.argv.includes('--install-hidden-instructions-plugin')) {
+  const installed = installHiddenInstructionsPlugin();
+  console.error(`Installed Amp hidden-instructions plugin at ${installed}`);
+  process.exit(0);
 } else {
   if (!process.env.AMP_API_KEY) {
     const stored = loadStoredApiKey();

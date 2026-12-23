@@ -26,6 +26,10 @@ export interface AmpThreadMapping {
   title?: string;
   /** ISO 8601 timestamp of the last completed turn. */
   updatedAt?: string;
+  /** Amp Space the session belongs to, when it is about a Space or its threads. */
+  space?: string;
+  /** Messages already shown per Amp thread, for catching up on new ones. */
+  seen?: Record<string, number>;
 }
 
 export interface ThreadMappingStore {
@@ -39,8 +43,13 @@ export function isAcpSessionId(sessionId: string): boolean {
   return ACP_SESSION_ID_PATTERN.test(sessionId);
 }
 
+/** Sessions opened from a shared Amp thread use the thread ID as session ID. */
+function isStoredSessionId(sessionId: string): boolean {
+  return isAcpSessionId(sessionId) || isAmpThreadId(sessionId);
+}
+
 function assertAcpSessionId(sessionId: string): void {
-  if (!isAcpSessionId(sessionId)) {
+  if (!isStoredSessionId(sessionId)) {
     throw new Error(`Invalid ACP session ID: ${sessionId}`);
   }
 }
@@ -60,13 +69,18 @@ function validateMapping(value: unknown, expectedSessionId: string): AmpThreadMa
     sessionId: expectedSessionId,
     threadId: mapping.threadId as string | null,
   };
-  for (const field of ['mode', 'model', 'agentMode', 'effort', 'executor', 'cwd', 'title', 'updatedAt'] as const) {
+  for (const field of ['mode', 'model', 'agentMode', 'effort', 'executor', 'cwd', 'title', 'updatedAt', 'space'] as const) {
     const fieldValue = mapping[field];
     if (fieldValue === undefined) continue;
     if (typeof fieldValue !== 'string') {
       throw new Error(`Invalid persisted mapping for ACP session ${expectedSessionId}`);
     }
     result[field] = fieldValue;
+  }
+  if (mapping.seen && typeof mapping.seen === 'object') {
+    const seen = Object.entries(mapping.seen as Record<string, unknown>)
+      .filter((entry): entry is [string, number] => isAmpThreadId(entry[0]) && Number.isInteger(entry[1]) && (entry[1] as number) >= 0);
+    if (seen.length > 0) result.seen = Object.fromEntries(seen);
   }
   return result;
 }
@@ -119,7 +133,7 @@ export class FileThreadMappingStore implements ThreadMappingStore {
     for (const name of names) {
       if (!name.endsWith('.json')) continue;
       const sessionId = name.slice(0, -'.json'.length);
-      if (!isAcpSessionId(sessionId)) continue;
+      if (!isStoredSessionId(sessionId)) continue;
       try {
         const contents = await readFile(path.join(this.sessionsDir, name), 'utf8');
         mappings.push(validateMapping(JSON.parse(contents), sessionId));

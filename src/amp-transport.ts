@@ -72,9 +72,15 @@ export interface AmpExecutionOptions {
   thinking?: boolean;
   executor?: 'local' | 'orb';
   project?: string;
+  /** Amp Space a new orb thread joins (`--space`). */
+  space?: string;
+  /** Title of a new thread (`--title`). */
+  title?: string;
   dangerouslyAllowAll?: boolean;
   mcpConfig?: AmpMcpConfig;
   continue?: boolean | string;
+  /** Seconds to wait for Amp plugins to load before running a local execute turn. */
+  pluginReadyTimeout?: number;
 }
 
 export interface AmpStreamMessage {
@@ -251,12 +257,14 @@ export function buildAmpCliArgs(options: AmpExecutionOptions): string[] {
   if (options.executor === 'orb') {
     args.push('--orb-execute');
     if (options.project) args.push('--project', options.project);
+    if (options.space) args.push('--space', options.space);
   } else {
     // Streaming input keeps one local Amp process alive across turns and lets
     // a later prompt set Amp's top-level `steer` marker.
     args.push('--stream-json-input');
   }
   args.push('--no-archive-after-execute');
+  if (options.title && !options.continue) args.push('--title', options.title);
   if (options.agentMode) args.push('--mode', options.agentMode);
   // Amp pins model and effort when it creates a thread and rejects both on `threads continue`.
   if (options.model && !options.continue) {
@@ -265,6 +273,9 @@ export function buildAmpCliArgs(options: AmpExecutionOptions): string[] {
   }
   if (options.dangerouslyAllowAll) args.push('--dangerously-allow-all');
   if (options.mcpConfig) args.push('--mcp-config', JSON.stringify(options.mcpConfig));
+  if (options.executor !== 'orb' && options.pluginReadyTimeout !== undefined) {
+    args.push('--plugin-ready-timeout', String(options.pluginReadyTimeout));
+  }
 
   return args;
 }

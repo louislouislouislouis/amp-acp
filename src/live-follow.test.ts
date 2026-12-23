@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test';
-import { classifyAgentState, quoteOutsideMessage, ThreadFollower, type ThreadSnapshot } from './live-follow.js';
+import { ThreadEventsError, type ThreadEvent } from './amp-events.js';
+import { spaceChatView } from './shared-threads.js';
+import { classifyAgentState, quoteOutsideMessage, StreamFollower, StreamLiveFollow, ThreadFollower, type Follow, type FollowSink, type ThreadSnapshot } from './live-follow.js';
 
 const at = (ms: number) => new Date(ms).toISOString();
 const text = (id: string, role: string, value: string, ms: number, extra = {}) =>
@@ -135,4 +137,120 @@ test('shortens a very long outside message', () => {
   const { text: shown } = (update as { content: { text: string } }).content;
   expect(shown.length).toBeLessThan(1_600);
   expect(shown).toContain('…');
+});
+
+describe('stream follower', () => {
+  const message = (id: string, role: string, value: string, ms: number, extra = {}) =>
+    ({ type: 'message', cursor: 1, message: { messageID: id, role, createdAt: at(ms), content: [{ type: 'text', text: value }], ...extra } }) as ThreadEvent;
+
+  /** Emits the events, then waits until stopped, like an open stream. */
+  function source(events: ThreadEvent[], options: { missing?: boolean } = {}) {
+    const cursors: (number | undefined)[] = [];
+    return {
+      cursors,
+      eventCursor: async () => {
+        if (options.missing) throw new ThreadEventsError(404, 'no event stream');
+        return 42;
+      },
+      async *events(_threadId: string, { cursor, signal }: { cursor?: number; signal: AbortSignal }) {
+        cursors.push(cursor);
+        for (const event of events) yield event;
+        await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));
+      },
+    };
+  }
+
+  function sink() {
+    const log: string[] = [];
+    const value: FollowSink = {
+      update: async (u) => {
+        const c = (u as { content?: { text?: string } }).content;
+        log.push(`${u.sessionUpdate}:${c?.text ?? ''}`);
+      },
+      state: async (s) => { log.push(`state:${s}`); },
+    };
+    return { log, value };
+  }
+
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+
+  test('shows new messages once, from the current cursor, and quotes other people', async () => {
+    const events = source([
+      { type: 'agent_state', state: 'working' },
+      { type: 'ready', cursor: 42 },
+      message('u1', 'user', 'Can you check?', 5_000),
+      message('a1', 'assistant', 'Chec', 5_100, { content: [{ type: 'text', text: 'Chec', blockState: 'streaming' }] }),
+      message('a1', 'assistant', 'Checked.', 5_100),
+      message('a1', 'assistant', 'Checked.', 5_100),
+      { type: 'agent_state', state: 'idle' },
+    ]);
+    const { log, value } = sink();
+    const follower = new StreamFollower('T-1', events, value, () => {});
+    void follower.run();
+    await settle();
+    follower.stop();
+    expect(events.cursors).toEqual([42]);
+    expect(log).toEqual([
+      'state:running',
+      'agent_message_chunk:> **Sent to Amp outside this app**\n>\n> Can you check?\n\n',
+      'agent_message_chunk:Checked.',
+      'state:idle',
+    ]);
+  });
+
+  test('skips a message the client posted and shows only Space posts', async () => {
+    const events = source([
+      message('M-mine', 'user', 'Hello team', 5_000),
+      { type: 'message', cursor: 2, message: { messageID: 'M-a1', role: 'assistant', createdAt: at(5_100), content: [{ type: 'tool_use', id: 'post-1', name: 'post', input: { text: 'Hi Louis.' } }, { type: 'text', text: 'Replied to Louis.' }] } } as ThreadEvent,
+      { type: 'message', cursor: 3, message: { messageID: 'M-r1', role: 'user', createdAt: at(5_200), content: [{ type: 'tool_result', toolUseID: 'post-1', run: { status: 'done' } }] } } as ThreadEvent,
+    ]);
+    const { log, value } = sink();
+    const follower = new StreamFollower('T-1', events, { ...value, view: spaceChatView(true) }, () => {});
+    follower.skip('M-mine');
+    void follower.run();
+    await settle();
+    follower.stop();
+    expect(log).toEqual(['state:running', 'agent_message_chunk:Hi Louis.']);
+  });
+
+  test('stays quiet during the client\'s own turn and skips what it streamed', async () => {
+    let clock = 1_000;
+    const events: ThreadEvent[] = [];
+    let push: (() => void) | undefined;
+    const live = {
+      eventCursor: async () => 1,
+      async *events(_id: string, { signal }: { cursor?: number; signal: AbortSignal }) {
+        for (;;) {
+          while (events.length > 0) yield events.shift()!;
+          await new Promise<void>((resolve) => { push = resolve; signal.addEventListener('abort', () => resolve(), { once: true }); });
+          if (signal.aborted) return;
+        }
+      },
+    };
+    const send = async (...next: ThreadEvent[]) => { events.push(...next); push?.(); await settle(); };
+    const { log, value } = sink();
+    const follower = new StreamFollower('T-1', live, value, () => {}, () => clock);
+    void follower.run();
+    await settle();
+    follower.beginOwnTurn();
+    await send({ type: 'agent_state', state: 'working' }, message('mine', 'user', 'Go', 1_500), message('a1', 'assistant', 'Done', 1_600));
+    clock = 2_000;
+    follower.endOwnTurn();
+    await send(message('a1', 'assistant', 'Done', 1_600), message('late', 'assistant', 'Late copy', 1_900), message('u2', 'user', 'Thanks', 2_500));
+    follower.stop();
+    expect(log).toEqual(['state:running', 'agent_message_chunk:> **Sent to Amp outside this app**\n>\n> Thanks\n\n']);
+  });
+
+  test('falls back to polling for a thread without an event stream', async () => {
+    const followed: string[] = [];
+    const fallback: Follow = {
+      follow: (sessionId, threadId) => { followed.push(`${sessionId}:${threadId}`); return { threadId, beginOwnTurn() {}, endOwnTurn() {} }; },
+      get: () => undefined,
+      stop: () => {},
+    };
+    const live = new StreamLiveFollow(source([], { missing: true }), fallback);
+    live.follow('S-1', 'T-local', sink().value);
+    await settle();
+    expect(followed).toEqual(['S-1:T-local']);
+  });
 });

@@ -66,6 +66,16 @@ export function createAcpConversionState(): AcpConversionState {
   return { todoToolCallIds: new Set(), mcpToolCallIds: new Set() };
 }
 
+const SUGGESTED_REPLIES = /\n*<suggested-replies>\n?([\s\S]*?)\n?<\/suggested-replies>/g;
+
+/** Amp's web app turns `<suggested-replies>` into buttons; clients render the tag as raw text, so list them. */
+function readableAgentText(text: string): string {
+  return text.replace(SUGGESTED_REPLIES, (_, body: string) => {
+    const replies = body.split('\n').map((line) => line.trim()).filter(Boolean);
+    return replies.length ? `\n\n**Suggested replies**\n${replies.map((reply) => `- ${reply}`).join('\n')}` : '';
+  });
+}
+
 export function toAcpNotifications(
   message: AmpMessage,
   sessionId: string,
@@ -78,7 +88,7 @@ export function toAcpNotifications(
         sessionId,
         update: {
           sessionUpdate: message.type === 'assistant' ? 'agent_message_chunk' : 'user_message_chunk',
-          content: { type: 'text', text: content } as ContentBlock,
+          content: { type: 'text', text: message.type === 'assistant' ? readableAgentText(content) : content } as ContentBlock,
           ...(message.message?.id ? { messageId: message.message.id } : {}),
         },
       },
@@ -87,12 +97,13 @@ export function toAcpNotifications(
   const output: SessionNotification[] = [];
   if (!Array.isArray(content)) return output;
   for (const chunk of content) {
+    if (chunk && typeof chunk === 'object' && chunk.hidden === true) continue;
     let update: SessionNotification['update'] | null = null;
     switch (chunk.type) {
       case 'text':
         update = {
           sessionUpdate: message.type === 'assistant' ? 'agent_message_chunk' : 'user_message_chunk',
-          content: { type: 'text', text: chunk.text } as ContentBlock,
+          content: { type: 'text', text: message.type === 'assistant' ? readableAgentText(chunk.text) : chunk.text } as ContentBlock,
         };
         break;
       case 'image':

@@ -7,6 +7,7 @@ import {
   agent,
 } from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import type * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
+import { RequestError } from '@agentclientprotocol/sdk';
 import type {
   CancelNotification,
   InitializeRequest,
@@ -15,13 +16,17 @@ import type {
   NewSessionResponse,
   PromptRequest,
   PromptResponse,
+  SessionConfigOption,
   SessionNotification,
   SessionUpdate,
 } from '@agentclientprotocol/sdk/unstable';
 import packageJson from '../package.json';
 import type { AcpClient } from './acp-client.js';
-import { LiveFollow } from './live-follow.js';
+import { ampEventsApiFromEnv } from './amp-api.js';
+import { isAmpThreadId } from './amp-transport.js';
+import { LiveFollow, StreamLiveFollow, type Follow } from './live-follow.js';
 import { AmpAcpAgent, preparePrompt } from './server.js';
+import { spaceChatView, spaceIds } from './shared-threads.js';
 
 const PACKAGE_VERSION: string = packageJson.version;
 const PLAN_ID = 'amp-plan';
@@ -94,6 +99,13 @@ function messageIdFor(sessionId: string): string {
   return `M-${sessionId}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+/** Live follow is opt-in. With an API token it streams events; otherwise it polls the CLI. */
+function createLiveFollow(): Follow | undefined {
+  if (process.env.AMP_ACP_LIVE_FOLLOW !== '1') return undefined;
+  const api = ampEventsApiFromEnv();
+  return api ? new StreamLiveFollow(api) : new LiveFollow();
+}
+
 /**
  * Experimental ACP v2 adapter. The session, model, prompt queue, cancellation,
  * and Amp transport behavior stay in the v1 `AmpAcpAgent`; this class translates
@@ -108,7 +120,9 @@ export class AcpV2Adapter {
   private connection?: AgentConnection;
   private readonly inner: AmpAcpAgent;
   private readonly inflightBySession = new Map<string, number>();
-  private readonly live = process.env.AMP_ACP_LIVE_FOLLOW === '1' ? new LiveFollow() : undefined;
+  /** Sessions replaying history, whose user messages pass through. */
+  private readonly replaying = new Set<string>();
+  private readonly live = createLiveFollow();
 
   constructor() {
     const fakeClient: AcpClient = {
@@ -199,31 +213,50 @@ export class AcpV2Adapter {
   }
 
   private async resumeSession(request: v2.ResumeSessionRequest): Promise<v2.ResumeSessionResponse> {
-    const session = await this.inner.resumeSession({
-      sessionId: request.sessionId,
-      cwd: request.cwd,
-      mcpServers: toV1McpServers(request.mcpServers),
-    });
+    const params = { sessionId: request.sessionId, cwd: request.cwd, mcpServers: toV1McpServers(request.mcpServers) ?? [] };
+    const replayFrom = (request as { replayFrom?: { type?: string } | null }).replayFrom;
+    if (replayFrom && replayFrom.type !== 'start') {
+      throw RequestError.invalidParams(undefined, `Unsupported replayFrom: ${replayFrom.type}`);
+    }
+    let configOptions: SessionConfigOption[] | undefined | null;
+    if (replayFrom) {
+      // v2 has no session/load: clients import a session by resuming it with a replay from the start.
+      this.replaying.add(request.sessionId);
+      try {
+        configOptions = (await this.inner.loadSession(params)).configOptions;
+      } finally {
+        this.replaying.delete(request.sessionId);
+      }
+      await this.sendUpdate(request.sessionId, { sessionUpdate: 'state_update', state: 'idle', ...this.background(request.sessionId) } as v2.SessionUpdate);
+    } else {
+      configOptions = (await this.inner.resumeSession(params)).configOptions;
+    }
     this.startFollowing(request.sessionId);
-    return { configOptions: toAcpV2ConfigOptions(session.configOptions) };
+    return { configOptions: toAcpV2ConfigOptions(configOptions) };
   }
 
   private startFollowing(sessionId: string): void {
-    const threadId = this.inner.sessions.get(sessionId)?.threadId;
+    // A session over a shared thread or a Space follows that thread until it continues in a thread of its own.
+    const threadId = this.inner.sessions.get(sessionId)?.threadId ?? (isAmpThreadId(sessionId) ? sessionId : undefined);
     if (!this.live || !threadId) return;
     this.live.follow(sessionId, threadId, {
+      // As in catch-up: a shared thread followed under its own ID may be a Space chat.
+      ...(threadId === sessionId ? { view: spaceChatView(spaceIds().includes(threadId)) } : {}),
       update: (update) => this.sendUpdate(sessionId, toAcpV2Update(update as SessionUpdate)),
-      state: (state) => this.sendUpdate(sessionId, {
-        sessionUpdate: 'state_update',
-        state,
-        ...(state === 'idle' ? { stopReason: 'end_turn' } : {}),
-        background: WATCH_BACKGROUND,
-      } as unknown as v2.SessionUpdate),
+      state: async (state) => {
+        await this.sendUpdate(sessionId, {
+          sessionUpdate: 'state_update',
+          state,
+          ...(state === 'idle' ? { stopReason: 'end_turn' } : {}),
+          background: WATCH_BACKGROUND,
+        } as unknown as v2.SessionUpdate);
+        if (state === 'idle') void this.inner.markShown(sessionId, threadId);
+      },
     });
   }
 
   private background(sessionId: string): { background?: typeof WATCH_BACKGROUND } {
-    return this.live && this.inner.sessions.get(sessionId)?.threadId ? { background: WATCH_BACKGROUND } : {};
+    return this.live && (this.inner.sessions.get(sessionId)?.threadId || isAmpThreadId(sessionId)) ? { background: WATCH_BACKGROUND } : {};
   }
 
   private async closeSession(request: v2.CloseSessionRequest): Promise<void> {
@@ -255,7 +288,7 @@ export class AcpV2Adapter {
       messageId,
       content: { type: 'text', text },
     });
-    await this.sendUpdate(request.sessionId, { sessionUpdate: 'state_update', state: 'running' });
+    await this.sendUpdate(request.sessionId, { sessionUpdate: 'state_update', state: 'running', ...this.background(request.sessionId) } as v2.SessionUpdate);
 
     void this.inner
       .prompt({
@@ -311,7 +344,9 @@ export class AcpV2Adapter {
     if (next <= 0) {
       this.inflightBySession.delete(sessionId);
       this.startFollowing(sessionId);
-      this.live?.get(sessionId)?.endOwnTurn();
+      const follower = this.live?.get(sessionId);
+      for (const id of this.inner.postedMessageIds(sessionId)) follower?.skip(id);
+      follower?.endOwnTurn();
     } else {
       this.inflightBySession.set(sessionId, next);
     }
@@ -321,7 +356,7 @@ export class AcpV2Adapter {
     const update = notification.update;
     // The v2 facade emits the user message itself so the prompt response and
     // the echoed message always share one messageId.
-    if (update.sessionUpdate === 'user_message_chunk') return;
+    if (update.sessionUpdate === 'user_message_chunk' && !this.replaying.has(notification.sessionId)) return;
 
     await this.sendUpdate(notification.sessionId, toAcpV2Update(update));
   }

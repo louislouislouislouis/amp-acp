@@ -120,11 +120,14 @@ Clients that advertise `clientCapabilities.auth.terminal: true` receive a standa
 - **Session resume** — `session/load` reattaches to the underlying Amp thread after amp-acp restarts, so ACP clients can reopen earlier sessions
 - **Session metadata** — each session publishes a title derived from the first prompt (60 characters, whitespace collapsed) and an `updatedAt` timestamp after every turn via `session_info_update`; both are persisted with the session mapping and restored on load or resume
 - **Session discovery and lifecycle** — `session/list` returns persisted sessions (including new sessions that have not started an Amp thread yet; a new session that never gets a prompt is dropped on close or process exit), while `session/delete` and `session/close` cancel active and queued work. Delete removes only amp-acp's local mapping; the Amp thread itself is retained
+- **Threads shared with you** — set `AMP_ACP_SHARED_THREADS` to list other users' Amp threads in `session/list`, read them, and continue from them in a thread of your own. See [Threads shared with you](#threads-shared-with-you)
+- **Amp Spaces** — set `AMP_ACP_SPACES` to list a Space and the threads it created. Your own threads continue in place; the others are read-only. See [Amp Spaces](#amp-spaces)
 - **Native thread lifecycle** — ACP clients can persist Amp's durable thread ID and archive or unarchive that exact thread
 - **Native steering** — local CLI sessions keep the Amp process alive across cancellation and send the replacement prompt with Amp's `steer` marker instead of queuing it as ordinary input
 - **Token usage** — each `session/prompt` answers with the turn's token usage (`PromptResponse.usage`: input, output, cache reads and writes), counted from the usage Amp reports for each model response
 - **Context usage and notices** — stream `usage_update` from the latest model call and map Amp stop reasons (`max_tokens`, `max_turn_requests`); report failed MCP servers and permission denials as ACP notices when the client supports them
 - **Live plan updates** — Amp todo tool calls become ACP `plan` updates with the complete todo list, so clients can render progress instead of a raw tool call. Identical consecutive plans are suppressed
+- **Hidden client instructions** — Separates T3 Code's harness wrapper (`<t3_code_*>`, `<runtime_info>`, `<pull_request_linking>`) from `<user_request>`: strips it in Orb sessions (where local T3 MCP tools are absent), and in local CLI sessions delivers it invisibly via Amp's `agent.start` (`display: false`) plugin hook when `amp-acp --install-hidden-instructions-plugin` has been run or `AMP_ACP_HIDDEN_INSTRUCTIONS=1` is set (set `AMP_ACP_HIDDEN_INSTRUCTIONS=0` to disable)
 
 ### Context usage and session notices
 
@@ -193,8 +196,8 @@ The token needs the scopes `amp.api:threads:write`, `amp.api:threads.meta:read`,
 
 Differences from the CLI route:
 
-- Replies arrive per complete message, checked every 2 seconds, not per token.
-- Cancelling stops following the turn. The Orb keeps working, because the API has no call to stop it.
+- Replies arrive per complete message through the thread's event stream (`GET /api/v2/threads/{id}/events`), not per token. amp-acp reads the thread's event cursor before it posts, so it misses nothing, and reconnects from the last cursor when Amp closes the stream, about once a minute. A thread without an event stream is polled every 2 seconds instead.
+- Cancelling stops the turn in Amp too (`POST /api/v2/threads/{id}/interrupt`).
 - Image prompts are rejected with an error.
 - The project is the Amp project whose repository matches the `origin` remote; without a match the Orb starts without a project. `AMP_ACP_ORB_PROJECT` overrides this.
 - `session/load` history is also read through the API.
@@ -229,6 +232,38 @@ amp-acp advertises `sessionCapabilities.list`, `delete`, `close`, and `resume`.
 - `session/delete` does the same cancellation and removes the local mapping. It does **not** delete or archive the underlying Amp thread; the thread remains available through the Amp CLI. Delete and close are idempotent, including for unknown session IDs.
 
 Deleting a session also makes later `session/load` and `session/resume` calls fail with an unknown-session error until a new mapping is created.
+
+### Threads shared with you
+
+Amp does not list threads that other people share with you, but you can read them by ID. Set `AMP_ACP_SHARED_THREADS` to an `amp threads search` query, such as `author:robert after:30d`, or to `1` for `after:14d`:
+
+```bash
+AMP_ACP_SHARED_THREADS='author:robert after:30d' amp-acp
+```
+
+- `session/list` adds the matching threads you did not create, as `Shared: <title>`. The session ID is the Amp thread ID. amp-acp runs `amp threads search` twice: once with the query, once with `author:me` appended, and drops the threads in the second list.
+- `session/load` and `session/resume` open such an ID without a stored mapping. Load replays the thread from `amp threads export`. Space `post` calls replay as agent text.
+- The first prompt starts a **new** Amp thread that you own. amp-acp prefixes it with a link to the shared thread, so Amp reads it for context. Later prompts continue that new thread. amp-acp never writes to the shared thread.
+- After a restart, `session/load` replays the shared thread, then your continuation.
+- `session/delete` removes only the local record.
+
+### Amp Spaces
+
+A Space is a team chat thread that creates other threads, each owned by the person who asked for it. Set `AMP_ACP_SPACES` to one or more Space IDs or URLs, each with an optional `=<Amp project>` for the threads you start there:
+
+```bash
+AMP_ACP_SPACES='https://ampcode.com/threads/T-<space-id>=acme/web' amp-acp
+```
+
+- `session/list` adds the Space as `<Space> · Space (read-only)` and the threads it created as `<Space> › <title>`. Threads you did not create end with `(read-only)`. Each row has `_meta.amp` with `spaceId`, `spaceTitle`, `kind` (`space` or `thread`), and `owned`. amp-acp finds the threads with `amp threads search 'parent:<Space ID>'`, which returns direct children only. Rows for threads that a listed session already continues are left out.
+- A thread you created continues in place: amp-acp checks `id:<thread> author:me` and the thread's executor, then runs `amp threads continue <thread>` on its orb. Amp forwards your message to the Space.
+- A message in another user's Space thread starts a **new** thread of yours in the same Space (`amp -x --orb-execute --space <Space> --project <project>`), with a link to the thread it came from. Later messages continue that new thread.
+- The Amp CLI cannot post in the chat of a Space you do not own. A message in the Space session runs no Amp turn; amp-acp answers with what you can do instead.
+- **Experimental:** set `AMP_ACP_SPACE_CHAT_WRITE=1` to post in the Space chat the way the Amp web app does. amp-acp gets a thread-actor token (`POST /api/thread-actors`, with the Amp CLI's stored sign-in) and sends `client_post_space_chat_message` over the Space's WebSocket. Only the text inside `<user_request>` is posted; a message that still holds client instructions, an image, or a slash command is refused. The Space agent's answer arrives through live follow or `/sync`, and your own post is not shown twice. Amp does not document this path, so it may break; remove the flag to go back to read-only. The Rivet key comes from the Amp CLI binary, or `AMP_RIVET_TOKEN`.
+- New sessions get an **Amp Space** option. Pick a Space before the first message, and the first turn starts a thread of yours in that Space, on an orb. Set `AMP_ACP_DEFAULT_SPACE` to a Space ID or URL to start every new session there; a client that hides the option can then run one agent per Space.
+- Replays and `/sync` show the Space's worker reports as Markdown: the person's message as a quote, and the thread's answer as text.
+- `/sync` shows the messages Amp added to the session's threads since you last looked, without an Amp turn. amp-acp also shows them at the start of each turn in a session over a `T-…` thread. Clients that drop updates outside a turn need this, because Amp has no push.
+- When the client is T3 Code, amp-acp puts the T3 thread of each Space session in a thread group named after the Space, through T3's `acp-mcp-call`. T3 needs **Labs › Thread groups** on and accepts the call only during a turn, so the group appears after the first message or `/sync`.
 
 ### Amp execution transport
 
@@ -351,6 +386,8 @@ The v2 adapter keeps the existing session, model, queue, and Amp transport behav
 - v1 `plan` updates become v2 `plan_update`; v1 `tool_call` updates become v2 `tool_call_update`.
 - `session/resume`, `session/close`, `session/list`, and `session/set_config_option` forward to the existing implementation. Listing discovers adapter-persisted sessions, with working-directory filtering, titles, timestamps, and cursor pagination; it does not enumerate all Amp account threads.
 
+ACP v2 has no `session/load`. A client imports or reopens a session with `session/resume` and `replayFrom: { "type": "start" }`: the bridge replays the thread's history, user messages included, then sends a `state_update` before it answers. Other `replayFrom` values are rejected.
+
 v1 remains the default and is unchanged for Zed, Lody, and other clients that negotiate ACP v1. The v2 adapter is a compatibility bridge, not yet a native v2 implementation: Amp's internal queue and cancellation still drive turns, and there is no v2-native steering or persisted plan identity. The v2 bridge does not register or advertise the v1 `amp-acp/thread-lifecycle` and `amp-acp/steering` extensions. Execution failures use its existing error-notice and idle-state path with stop reason `refusal`; `session/prompt` still returns a `messageId` immediately.
 
 #### Live threads
@@ -361,11 +398,13 @@ An Amp thread can start working without the ACP client: on a schedule, from a Gi
 AMP_ACP_PROTOCOL=v2 AMP_ACP_LIVE_FOLLOW=1 amp-acp
 ```
 
-- A session is followed once it has an Amp thread: after `session/resume`, or after its first turn.
-- Changes are detected with `amp threads list`, one call for all sessions, every 4 seconds (`AMP_ACP_FOLLOW_INTERVAL_MS`, minimum 2000). `amp threads export` runs for a thread only when it changed or is still running.
+- A session is followed once it has an Amp thread: after `session/resume`, or after its first turn. A session over a shared thread or a Space follows that thread until it continues in a thread of its own.
+- With `AMP_ACP_API_TOKEN_FILE`, or `AMP_ACP_EVENTS_TOKEN_FILE` to use the token for following only, orb threads and Spaces are followed through their event stream, so changes arrive as they happen. The token needs `amp.api:threads.meta:read` and `amp.api:threads.contents:read`.
+- Without a token, or for a thread without an event stream (local threads), changes are detected with `amp threads list`, one call for all sessions, every 4 seconds (`AMP_ACP_FOLLOW_INTERVAL_MS`, minimum 2000). `amp threads export` runs for a thread only when it changed or is still running.
 - The turn is reported as `state_update` `running`, the new messages and tool calls, then `idle`, or `requires_action` when Amp waits for approval.
 - Messages sent from elsewhere arrive as a quoted agent message, because clients drop user messages they did not send.
 - `state_update` carries `background: [{ "type": "amp_thread_watch" }]` while a session is followed, so clients that close idle sessions can keep this one open.
+- T3 Code shows such a burst as a new run marked "Background activity updated". It accepts them only after the session ran one turn in the current agent process, so send one message, or `/sync`, after opening a thread.
 
 Off by default. Text arrives per complete message, not per token, and a very large thread is read less often because its export takes longer.
 
