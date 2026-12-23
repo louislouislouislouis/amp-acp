@@ -247,15 +247,19 @@ AMP_ACP_SHARED_THREADS='author:robert after:30d' amp-acp
 
 ### Amp Spaces
 
-A Space is a team chat thread that creates other threads, each owned by the person who asked for it. Set `AMP_ACP_SPACES` to one or more Space IDs or URLs:
+A Space is a team chat thread that creates other threads, each owned by the person who asked for it. Set `AMP_ACP_SPACES` to one or more Space IDs or URLs, each with an optional `=<Amp project>` for the threads you start there:
 
 ```bash
-AMP_ACP_SPACES='https://ampcode.com/threads/T-<space-id>' amp-acp
+AMP_ACP_SPACES='https://ampcode.com/threads/T-<space-id>=acme/web' amp-acp
 ```
 
-- `session/list` adds the Space as `<Space> · Space (read-only)` and the threads it created as `<Space> › <title>`. Threads you did not create end with `(read-only)`. Each row has `_meta.amp` with `spaceId`, `spaceTitle`, `kind` (`space` or `thread`), and `owned`, so a client can group them. amp-acp finds the threads with `amp threads search 'parent:<Space ID>'`, which returns direct children only.
+- `session/list` adds the Space as `<Space> · Space (read-only)` and the threads it created as `<Space> › <title>`. Threads you did not create end with `(read-only)`. Each row has `_meta.amp` with `spaceId`, `spaceTitle`, `kind` (`space` or `thread`), and `owned`. amp-acp finds the threads with `amp threads search 'parent:<Space ID>'`, which returns direct children only. Rows for threads that a listed session already continues are left out.
 - A thread you created continues in place: amp-acp checks `id:<thread> author:me` and the thread's executor, then runs `amp threads continue <thread>` on its orb. Amp forwards your message to the Space.
-- The Space and other people's threads work like [threads shared with you](#threads-shared-with-you): replay, then a new thread of your own. The Amp CLI refuses to open a Space.
+- A message in another user's Space thread starts a **new** thread of yours in the same Space (`amp -x --orb-execute --space <Space> --project <project>`), with a link to the thread it came from. Later messages continue that new thread.
+- The Amp CLI cannot post in the chat of a Space you do not own. A message in the Space session runs no Amp turn; amp-acp answers with what you can do instead.
+- New sessions get an **Amp Space** option. Pick a Space before the first message, and the first turn starts a thread of yours in that Space, on an orb.
+- `/sync` shows the messages Amp added to the session's threads since you last looked, without an Amp turn. amp-acp also shows them at the start of each turn in a session over a `T-…` thread. Clients that drop updates outside a turn need this, because Amp has no push.
+- When the client is T3 Code, amp-acp puts the T3 thread of each Space session in a thread group named after the Space, through T3's `acp-mcp-call`. T3 needs **Labs › Thread groups** on and accepts the call only during a turn, so the group appears after the first message or `/sync`.
 
 ### Amp execution transport
 

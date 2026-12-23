@@ -6,7 +6,7 @@ import path from 'node:path';
 import type { AcpClient } from './acp-client.js';
 import type { AmpExecutionRequest, AmpStreamMessage, AmpTransport } from './amp-transport.js';
 import { AmpAcpAgent } from './server.js';
-import { executorForThread, findSharedThreads, sharedThreadsQuery, spaceIds, spacePostsAsText, type ThreadSearch } from './shared-threads.js';
+import { executorForThread, findSharedThreads, sharedThreadsQuery, spaceConfigs, spaceIds, spacePostsAsText, type ThreadSearch } from './shared-threads.js';
 import type { ExportedThread } from './thread-history.js';
 
 const sharedId = 'T-11111111-1111-4111-8111-111111111111';
@@ -202,20 +202,36 @@ describe('Space threads', () => {
   const mineId = 'T-55555555-5555-4555-8555-555555555555';
   const theirsId = 'T-66666666-6666-4666-8666-666666666666';
   const newId = 'T-77777777-7777-4777-8777-777777777777';
+  const t3Bridge = {
+    name: 't3-code',
+    command: '/Applications/T3.app/T3',
+    args: ['/app/bin.mjs', 'acp-mcp-bridge'],
+    env: [{ name: 'T3_ACP_MCP_ENDPOINT', value: 'http://127.0.0.1:1/mcp' }],
+  };
   let stateDir: string;
   const originalStateDir = process.env.AMP_ACP_STATE_DIR;
   const originalSpaces = process.env.AMP_ACP_SPACES;
   let executions: { via: 'cli' | 'orb'; request: AmpExecutionRequest }[];
   let exported: string[];
-  let queries: string[];
+  let updates: SessionNotification[];
+  let groups: { command: string; id: string; name: string }[];
+  let threads: Record<string, ExportedThread>;
 
   beforeEach(() => {
     stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'amp-acp-spaces-'));
     process.env.AMP_ACP_STATE_DIR = stateDir;
-    process.env.AMP_ACP_SPACES = `https://ampcode.com/threads/${spaceId}`;
+    process.env.AMP_ACP_SPACES = `https://ampcode.com/threads/${spaceId}=acme/web`;
     executions = [];
     exported = [];
-    queries = [];
+    updates = [];
+    groups = [];
+    const message = (role: string, text: string) => ({ role, content: [{ type: 'text', text }] });
+    threads = {
+      [spaceId]: { title: 'voize OS France', executorType: 'virtual', messages: [message('user', 'Hi team')] },
+      [mineId]: { title: 'Anne Boivent setup', executorType: 'sandbox', messages: [message('user', 'Set it up')] },
+      [theirsId]: { title: 'NETFactu usage', executorType: 'sandbox', messages: [message('user', 'Count them')] },
+      [newId]: { title: 'New work', executorType: 'sandbox', messages: [message('user', 'Go'), message('assistant', 'Done')] },
+    };
   });
 
   afterEach(() => {
@@ -238,34 +254,40 @@ describe('Space threads', () => {
   }
 
   function createAgent(owned = new Set([mineId])) {
-    const client = { sessionUpdate: async () => {}, notify: async () => {} } as unknown as AcpClient;
+    const client = {
+      sessionUpdate: async (notification: SessionNotification) => { updates.push(notification); },
+      notify: async () => {},
+    } as unknown as AcpClient;
     return new AmpAcpAgent(client, fakeTransport('cli'), {
       orbTransport: fakeTransport('orb'),
       exportThread: async (threadId) => {
         exported.push(threadId);
-        return {
-          title: threadId === spaceId ? 'voize OS France' : 'Some work',
-          executorType: threadId === spaceId ? 'virtual' : 'sandbox',
-          messages: [{ role: 'user', content: [{ type: 'text', text: 'Hi' }] }],
-        };
+        return structuredClone(threads[threadId]!);
       },
       replayRetry: { attempts: 1, delayMs: 0 },
       discoverPluginModes: () => [],
       discoverModels: () => [],
       searchThreads: async (query) => {
-        queries.push(query);
         if (query === `id:${spaceId}`) return [{ id: spaceId, title: 'voize OS France', updatedAt: '2026-12-23T12:24:52.466Z' }];
         if (query === `parent:${spaceId}`) return [{ id: mineId, title: 'Anne Boivent setup' }, { id: theirsId, title: 'NETFactu usage' }];
         if (query === `parent:${spaceId} author:me`) return [{ id: mineId }];
         const id = query.match(/^id:(\S+) author:me$/)?.[1];
         return id && owned.has(id) ? [{ id }] : [];
       },
+      groupT3Thread: async (server, group) => { groups.push({ command: server.command, id: group.id, name: group.name }); },
     });
   }
 
-  it('reads Space IDs from IDs or URLs', () => {
+  const texts = () => updates.flatMap(({ update }) =>
+    update.sessionUpdate === 'agent_message_chunk' && update.content.type === 'text' ? [update.content.text] : []);
+
+  it('reads Space IDs and projects from IDs or URLs', () => {
     expect(spaceIds('')).toEqual([]);
     expect(spaceIds(`https://ampcode.com/threads/${spaceId}, ${mineId} ${spaceId}`)).toEqual([spaceId, mineId]);
+    expect(spaceConfigs(`${spaceId}=acme/web,https://ampcode.com/threads/${mineId}`)).toEqual([
+      { id: spaceId, project: 'acme/web' },
+      { id: mineId },
+    ]);
     expect(executorForThread('sandbox')).toBe('orb');
     expect(executorForThread('local-client')).toBe('local');
     expect(executorForThread('virtual')).toBeUndefined();
@@ -296,16 +318,17 @@ describe('Space threads', () => {
     ]);
   });
 
-  it('continues a Space thread the user owns in place, on its orb', async () => {
+  it('continues a Space thread the user owns in place, on its orb, and groups the T3 thread', async () => {
     const agent = createAgent();
-    await agent.listSessions({ cwd: '/work' });
-    await agent.loadSession({ sessionId: mineId, cwd: '/work', mcpServers: [] });
+    await agent.loadSession({ sessionId: mineId, cwd: '/work', mcpServers: [t3Bridge] });
     await agent.prompt({ sessionId: mineId, prompt: [{ type: 'text', text: 'Go on' }] });
 
     expect(executions).toHaveLength(1);
     expect(executions[0]!.via).toBe('cli');
     expect(executions[0]!.request.options).toMatchObject({ continue: mineId, executor: 'orb' });
+    expect(executions[0]!.request.options.space).toBeUndefined();
     expect(executions[0]!.request.prompt).toBe('Go on');
+    expect(groups).toEqual([{ command: '/Applications/T3.app/T3', id: 'amp-space-44444444-4444-4444-8444-444444444444', name: 'voize OS France' }]);
 
     exported = [];
     const restarted = createAgent();
@@ -315,14 +338,75 @@ describe('Space threads', () => {
     expect(executions.at(-1)!.request.options).toMatchObject({ continue: mineId, executor: 'orb' });
   });
 
-  it('keeps other users\' threads and the Space read-only', async () => {
+  it('starts work from another user\'s Space thread in a new thread of that Space', async () => {
+    const agent = createAgent();
+    await agent.loadSession({ sessionId: theirsId, cwd: '/work', mcpServers: [] });
+    await agent.prompt({ sessionId: theirsId, prompt: [{ type: 'text', text: 'Hello' }] });
+    await agent.prompt({ sessionId: theirsId, prompt: [{ type: 'text', text: 'Again' }] });
+
+    expect(executions[0]!.via).toBe('cli');
+    expect(executions[0]!.request.options).toMatchObject({ executor: 'orb', space: spaceId, project: 'acme/web' });
+    expect(executions[0]!.request.options.continue).toBeUndefined();
+    expect(executions[0]!.request.prompt).toStartWith(`Continue from the Amp thread https://ampcode.com/threads/${theirsId} in this Space.`);
+    expect(executions[1]!.request.options).toMatchObject({ continue: newId, executor: 'orb' });
+    expect(executions[1]!.request.options.space).toBeUndefined();
+    expect(executions.some(({ request }) => request.options.continue === theirsId)).toBe(false);
+  });
+
+  it('does not run Amp for a message in the Space chat', async () => {
     const agent = createAgent(new Set([mineId, spaceId]));
-    for (const id of [theirsId, spaceId]) {
-      await agent.loadSession({ sessionId: id, cwd: '/work', mcpServers: [] });
-      await agent.prompt({ sessionId: id, prompt: [{ type: 'text', text: 'Hello' }] });
-    }
-    expect(executions.map(({ via, request }) => [via, request.options.continue])).toEqual([['cli', undefined], ['cli', undefined]]);
-    expect(executions.every(({ request }) => request.prompt.startsWith('Continue from the Amp thread'))).toBe(true);
+    await agent.loadSession({ sessionId: spaceId, cwd: '/work', mcpServers: [] });
+    const response = await agent.prompt({ sessionId: spaceId, prompt: [{ type: 'text', text: 'Hello team' }] });
+    expect(response.stopReason).toBe('end_turn');
+    expect(executions).toEqual([]);
+    expect(texts().join('')).toContain('/sync');
+  });
+
+  it('shows new messages on /sync, once, without an Amp turn', async () => {
+    const agent = createAgent();
+    await agent.loadSession({ sessionId: theirsId, cwd: '/work', mcpServers: [] });
+    threads[theirsId]!.messages.push(
+      { role: 'assistant', content: [{ type: 'text', text: 'There are 4.' }] },
+      { role: 'user', content: [{ type: 'text', text: 'Thanks' }] },
+    );
+    updates = [];
+    await agent.prompt({ sessionId: theirsId, prompt: [{ type: 'text', text: '<user_request>\n/sync\n</user_request>' }] });
+    expect(texts()).toEqual([
+      '**New in Amp since you last looked**\n\n',
+      'There are 4.',
+      '> **Sent to Amp outside this app**\n>\n> Thanks\n\n',
+    ]);
+
+    updates = [];
+    await agent.prompt({ sessionId: theirsId, prompt: [{ type: 'text', text: '/sync' }] });
+    expect(texts()).toEqual(['Nothing new in Amp since you last looked.']);
+    expect(executions).toEqual([]);
+  });
+
+  it('offers the Spaces to a new session and starts its first thread there', async () => {
+    const agent = createAgent();
+    const session = await agent.newSession({ cwd: '/work', mcpServers: [t3Bridge] });
+    const option = session.configOptions?.find((candidate) => candidate.id === 'amp-space');
+    expect(option).toMatchObject({ currentValue: 'none' });
+    expect(option && 'options' in option ? option.options : []).toEqual([
+      { value: 'none', name: 'No Space' },
+      { value: spaceId, name: 'voize OS France' },
+    ]);
+
+    await agent.setSessionConfigOption({ sessionId: session.sessionId, configId: 'amp-space', value: spaceId });
+    await agent.prompt({ sessionId: session.sessionId, prompt: [{ type: 'text', text: 'Fix the bug' }] });
+    await agent.prompt({ sessionId: session.sessionId, prompt: [{ type: 'text', text: 'Ship it' }] });
+
+    expect(executions[0]!.via).toBe('cli');
+    expect(executions[0]!.request.options).toMatchObject({ executor: 'orb', space: spaceId, project: 'acme/web' });
+    expect(executions[0]!.request.prompt).toBe('Fix the bug');
+    expect(executions[1]!.request.options).toMatchObject({ continue: newId, executor: 'orb' });
+    expect(groups.map((group) => group.id)).toEqual(['amp-space-44444444-4444-4444-8444-444444444444']);
+    await expect(agent.setSessionConfigOption({ sessionId: session.sessionId, configId: 'amp-space', value: 'none' }))
+      .rejects.toThrow('before the first message');
+
+    const listed = await agent.listSessions({ cwd: '/work' });
+    expect(listed.sessions.filter((row) => row.sessionId === newId)).toEqual([]);
   });
 
   it('refuses a stored in-place session once the thread is no longer the user\'s', async () => {

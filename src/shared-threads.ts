@@ -41,10 +41,28 @@ export async function findSharedThreads(search: ThreadSearch, query: string, lim
   return all.filter((thread) => isAmpThreadId(thread.id) && !own.has(thread.id));
 }
 
-/** Space IDs from `AMP_ACP_SPACES`: thread IDs or URLs, in any separator. */
+export interface SpaceConfig {
+  id: string;
+  /** Amp project for threads started in the Space (`--project`). */
+  project?: string;
+}
+
+const THREAD_ID = /T-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+
+/** `AMP_ACP_SPACES`: Space IDs or URLs, each with an optional `=<Amp project>`, separated by spaces or commas. */
+export function spaceConfigs(value = process.env.AMP_ACP_SPACES): SpaceConfig[] {
+  const configs = new Map<string, SpaceConfig>();
+  for (const token of value?.split(/[\s,]+/) ?? []) {
+    const separator = token.indexOf('=');
+    const id = (separator === -1 ? token : token.slice(0, separator)).match(THREAD_ID)?.[0];
+    const project = separator === -1 ? '' : token.slice(separator + 1).trim();
+    if (id && !configs.has(id)) configs.set(id, { id, ...(project ? { project } : {}) });
+  }
+  return [...configs.values()];
+}
+
 export function spaceIds(value = process.env.AMP_ACP_SPACES): string[] {
-  const ids = value?.match(/T-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi) ?? [];
-  return [...new Set(ids)];
+  return spaceConfigs(value).map((config) => config.id);
 }
 
 export interface SpaceThread {
@@ -116,6 +134,38 @@ export const searchThreadsWithCli: ThreadSearch = (query, limit) => {
 
 function isSharedThread(value: unknown): value is SharedThread {
   return !!value && typeof value === 'object' && typeof (value as { id?: unknown }).id === 'string';
+}
+
+/** A new thread in a Space that starts from another user's thread there. */
+export function withSpaceThreadReference(prompt: PromptRequest['prompt'], threadId: string): PromptRequest['prompt'] {
+  return [
+    {
+      type: 'text',
+      text: `Continue from the Amp thread ${ampThreadUrl(threadId)} in this Space. Another user owns it: read it for context, but do not post to it or change it.\n\n`,
+    },
+    ...prompt,
+  ];
+}
+
+/** Messages before the first one Amp is still writing; only those count as seen. */
+export function settledLength(messages: ExportedThreadMessage[]): number {
+  const index = messages.findIndex((message) => {
+    const state = (message as { state?: { type?: unknown } }).state?.type;
+    return message.role === 'assistant' && (state === 'streaming' || state === 'in_progress');
+  });
+  return index === -1 ? messages.length : index;
+}
+
+const GROUP_COLORS = ['sky', 'violet', 'emerald', 'amber', 'rose', 'teal', 'indigo', 'orange'] as const;
+
+/** One T3 thread group per Space, stable across machines. */
+export function spaceGroup(spaceId: string, spaceTitle: string) {
+  const color = GROUP_COLORS[[...spaceId].reduce((sum, char) => sum + char.charCodeAt(0), 0) % GROUP_COLORS.length]!;
+  return {
+    id: `amp-space-${spaceId.slice(2).toLowerCase()}`,
+    name: spaceTitle.slice(0, 80),
+    icon: { kind: 'lucide', name: 'users', color },
+  };
 }
 
 /** The first turn starts a new thread and points Amp at the shared one. */

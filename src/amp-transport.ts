@@ -72,6 +72,8 @@ export interface AmpExecutionOptions {
   thinking?: boolean;
   executor?: 'local' | 'orb';
   project?: string;
+  /** Amp Space a new orb thread joins (`--space`). */
+  space?: string;
   dangerouslyAllowAll?: boolean;
   mcpConfig?: AmpMcpConfig;
   continue?: boolean | string;
@@ -251,6 +253,7 @@ export function buildAmpCliArgs(options: AmpExecutionOptions): string[] {
   if (options.executor === 'orb') {
     args.push('--orb-execute');
     if (options.project) args.push('--project', options.project);
+    if (options.space) args.push('--space', options.space);
   } else {
     // Streaming input keeps one local Amp process alive across turns and lets
     // a later prompt set Amp's top-level `steer` marker.
