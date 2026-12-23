@@ -76,12 +76,22 @@ import {
   spaceIds,
   spacePostsAsText,
   spaceThreadTitle,
-  withSharedThreadReference,
-  withSpaceThreadReference,
+  sharedThreadReference,
+  spaceThreadReference,
   type ThreadSearch,
 } from './shared-threads.js';
 import { findT3McpServer, groupT3Thread, type GroupT3Thread, type T3McpServer } from './t3-groups.js';
 import { quoteOutsideMessage } from './live-follow.js';
+import {
+  DEFAULT_PLUGIN_READY_TIMEOUT_SEC,
+  HiddenInstructionsStore,
+  INSTRUCTIONS_ENV_VAR,
+  installHiddenInstructionsPlugin,
+  isHiddenInstructionsPluginInstalled,
+  splitClientInstructions,
+  splitPreparedPrompt,
+  type SplitPreparedPromptResult,
+} from './hidden-instructions.js';
 import path from 'node:path';
 import packageJson from '../package.json';
 
@@ -123,9 +133,10 @@ function userRequestText(prompt: PromptRequest['prompt']): string {
 }
 
 function titleFromPrompt(prompt: PromptRequest['prompt']): string {
-  const text = prompt
+  const raw = prompt
     .flatMap((chunk) => chunk.type === 'text' ? [chunk.text] : [])
-    .join(' ')
+    .join(' ');
+  const text = splitClientInstructions(raw).userPrompt
     .replace(/\s+/g, ' ')
     .trim();
   return text ? text.slice(0, MAX_SESSION_TITLE_LENGTH).trim() : FALLBACK_SESSION_TITLE;
@@ -153,6 +164,15 @@ export interface PreparedPrompt {
  * Kept pure so protocol adapters can reject invalid input before acknowledging
  * a prompt or starting Amp.
  */
+function withReference(prompt: PreparedPrompt, reference: string): PreparedPrompt {
+  const [first, ...rest] = prompt.content;
+  return {
+    ...prompt,
+    textInput: reference + prompt.textInput,
+    content: first?.type === 'text' ? [{ ...first, text: reference + first.text }, ...rest] : [{ type: 'text', text: reference }, ...prompt.content],
+  };
+}
+
 export function preparePrompt(prompt: PromptRequest['prompt']): PreparedPrompt {
   let textInput = '';
   let pendingText = '';
@@ -534,6 +554,8 @@ interface AmpAcpAgentOptions {
   searchThreads?: ThreadSearch;
   /** Puts a T3 thread in a group; tests pass a stub. */
   groupT3Thread?: GroupT3Thread;
+  /** Override system plugin directory used for hidden client instructions; mainly for tests. */
+  hiddenInstructionsPluginDir?: string;
 }
 
 export class AmpAcpAgent {
@@ -556,6 +578,8 @@ export class AmpAcpAgent {
   /** Space of each Space thread seen in a listing. */
   private spaceOfThread = new Map<string, string>();
   private groupThread: GroupT3Thread;
+  private hiddenInstructionsPluginDir?: string;
+  private hiddenInstructionsStore = new HiddenInstructionsStore();
 
   constructor(
     client: AcpClient,
@@ -574,6 +598,7 @@ export class AmpAcpAgent {
     this.discoverModels = options.discoverModels ?? discoverModelsFromCli;
     this.searchThreads = options.searchThreads ?? searchThreadsWithCli;
     this.groupThread = options.groupT3Thread ?? groupT3Thread;
+    this.hiddenInstructionsPluginDir = options.hiddenInstructionsPluginDir;
   }
 
   async initialize(request: InitializeRequest): Promise<InitializeResponseWithAgentInfo> {
@@ -1264,6 +1289,7 @@ export class AmpAcpAgent {
       this.sessions.delete(params.sessionId);
     }
     this.transport.closeSession?.(params.sessionId);
+    this.hiddenInstructionsStore.removeSession(params.sessionId);
     await this.threadStore.delete?.(params.sessionId);
     return {};
   }
@@ -1275,6 +1301,7 @@ export class AmpAcpAgent {
       this.sessions.delete(params.sessionId);
     }
     this.transport.closeSession?.(params.sessionId);
+    this.hiddenInstructionsStore.removeSession(params.sessionId);
     return {};
   }
 
@@ -1412,6 +1439,22 @@ export class AmpAcpAgent {
     return { outcome: 'queued' };
   }
 
+  private isLocalHiddenInstructionsEnabled(transport: AmpTransport): boolean {
+    if (transport.name !== 'cli') return false;
+    const setting = process.env.AMP_ACP_HIDDEN_INSTRUCTIONS?.trim();
+    if (setting === '0') return false;
+    if (setting === '1') {
+      try {
+        installHiddenInstructionsPlugin(this.hiddenInstructionsPluginDir);
+        return true;
+      } catch (e) {
+        console.error('[acp] failed to install hidden-instructions plugin', e);
+        return false;
+      }
+    }
+    return isHiddenInstructionsPluginInstalled(this.hiddenInstructionsPluginDir);
+  }
+
   private async executePrompt(
     params: PromptRequest,
     s: SessionState,
@@ -1432,25 +1475,42 @@ export class AmpAcpAgent {
     // Work that starts from a Space or one of its threads starts a new thread in that Space.
     const startsInSpace = space !== undefined && !s.threadId && !ownSource;
     if (startsInSpace) s.executor = 'orb';
-    const reference = startsInSpace ? withSpaceThreadReference : withSharedThreadReference;
-    const prompt = shared && !s.threadId ? reference(params.prompt, params.sessionId) : params.prompt;
-    const { textInput, content, hasImages } = preparePrompt(prompt);
     if (!s.title) s.title = titleFromPrompt(params.prompt);
 
     // The SDK adds `--mode medium`, which would switch the mode of an existing orb
     // thread, and cannot pass `--space`.
     const transport = s.executor === 'orb' && !ownSource && !s.space ? this.orbTransport : this.transport;
+    const hiddenModeDisabled = process.env.AMP_ACP_HIDDEN_INSTRUCTIONS?.trim() === '0';
+    const useLocalHiddenPlugin = s.executor === 'local' && this.isLocalHiddenInstructionsEnabled(transport);
+    const prepared = preparePrompt(params.prompt);
+    const split: SplitPreparedPromptResult = !hiddenModeDisabled && (s.executor === 'orb' || useLocalHiddenPlugin)
+      ? splitPreparedPrompt(prepared)
+      : prepared;
+    // Added after the split, which would otherwise take it for client instructions and drop it.
+    const reference = shared && !s.threadId
+      ? (startsInSpace ? spaceThreadReference : sharedThreadReference)(params.sessionId)
+      : undefined;
+    const { textInput, content, hasImages } = reference ? withReference(split, reference) : split;
+
+    const env: Record<string, string> = { TERM: 'dumb' };
+    let pluginReadyTimeout: number | undefined;
+    if (useLocalHiddenPlugin) {
+      env[INSTRUCTIONS_ENV_VAR] = await this.hiddenInstructionsStore.write(params.sessionId, split.hiddenInstructions ?? '');
+      pluginReadyTimeout = DEFAULT_PLUGIN_READY_TIMEOUT_SEC;
+    }
+
     if (transport.name === 'cli') s.processStarted = true;
     // Effort needs a model, and explicit models always run through the CLI.
     const effort: AmpEffort | undefined = s.model && s.effort !== 'auto' ? s.effort : undefined;
     const options: AmpExecutionOptions = {
       cwd: s.cwd,
-      env: { TERM: 'dumb' },
+      env,
       ...(s.agentMode ? { agentMode: s.agentMode } : {}),
       ...(s.model ? { model: s.model } : {}),
       ...(effort ? { effort } : {}),
       thinking: process.env.AMP_ACP_DISABLE_THINKING !== '1',
       executor: s.executor,
+      ...(pluginReadyTimeout !== undefined ? { pluginReadyTimeout } : {}),
     };
 
     if (s.executor === 'orb') {
@@ -1586,6 +1646,7 @@ export class AmpAcpAgent {
 
   close(): void {
     this.transport.closeAll?.();
+    this.hiddenInstructionsStore.closeAll();
   }
 
   /**

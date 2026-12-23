@@ -109,10 +109,13 @@ export async function exportThreadMessages(
   return thread.messages;
 }
 
-/** Rewrite native tool results into the stream-JSON content shape. */
+/** Rewrite native tool results into the stream-JSON content shape, dropping hidden plugin blocks. */
 export function toStreamContent(content: unknown): unknown {
   return Array.isArray(content)
     ? content.flatMap((block: unknown) => {
+      if (typeof block === 'object' && block !== null && 'hidden' in block && block.hidden === true) {
+        return [];
+      }
       if (
         !block || typeof block !== 'object' ||
         !('type' in block) || block.type !== 'tool_result' || !('toolUseID' in block)

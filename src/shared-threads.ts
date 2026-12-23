@@ -1,5 +1,4 @@
 import { execFile } from 'node:child_process';
-import type { PromptRequest } from '@agentclientprotocol/sdk';
 import { isAmpThreadId } from './amp-transport.js';
 import type { ExportedThreadMessage } from './thread-history.js';
 
@@ -137,14 +136,8 @@ function isSharedThread(value: unknown): value is SharedThread {
 }
 
 /** A new thread in a Space that starts from another user's thread there. */
-export function withSpaceThreadReference(prompt: PromptRequest['prompt'], threadId: string): PromptRequest['prompt'] {
-  return [
-    {
-      type: 'text',
-      text: `Continue from the Amp thread ${ampThreadUrl(threadId)} in this Space. Another user owns it: read it for context, but do not post to it or change it.\n\n`,
-    },
-    ...prompt,
-  ];
+export function spaceThreadReference(threadId: string): string {
+  return `Continue from the Amp thread ${ampThreadUrl(threadId)} in this Space. Another user owns it: read it for context, but do not post to it or change it.\n\n`;
 }
 
 /** Messages before the first one Amp is still writing; only those count as seen. */
@@ -169,14 +162,8 @@ export function spaceGroup(spaceId: string, spaceTitle: string) {
 }
 
 /** The first turn starts a new thread and points Amp at the shared one. */
-export function withSharedThreadReference(prompt: PromptRequest['prompt'], threadId: string): PromptRequest['prompt'] {
-  return [
-    {
-      type: 'text',
-      text: `Continue from the Amp thread ${ampThreadUrl(threadId)}. Another user owns it: read it for context, but do not post to it or change it.\n\n`,
-    },
-    ...prompt,
-  ];
+export function sharedThreadReference(threadId: string): string {
+  return `Continue from the Amp thread ${ampThreadUrl(threadId)}. Another user owns it: read it for context, but do not post to it or change it.\n\n`;
 }
 
 interface ExportedBlock {

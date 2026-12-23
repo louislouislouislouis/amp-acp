@@ -353,6 +353,24 @@ describe('Space threads', () => {
     expect(executions.some(({ request }) => request.options.continue === theirsId)).toBe(false);
   });
 
+  it('sends only the user request and the thread reference from a T3 prompt', async () => {
+    const t3Prompt = (request: string) => [{
+      type: 'text' as const,
+      text: `<t3_code_instructions>Use t3 tools.</t3_code_instructions>\n<user_request>${request}</user_request>\n<runtime_info>T3</runtime_info>`,
+    }];
+    const agent = createAgent();
+    await agent.loadSession({ sessionId: theirsId, cwd: '/work', mcpServers: [] });
+    await agent.prompt({ sessionId: theirsId, prompt: t3Prompt('Count the invoices') });
+    await agent.loadSession({ sessionId: mineId, cwd: '/work', mcpServers: [] });
+    await agent.prompt({ sessionId: mineId, prompt: t3Prompt('Go on') });
+
+    expect(executions.map(({ request }) => request.prompt)).toEqual([
+      `Continue from the Amp thread https://ampcode.com/threads/${theirsId} in this Space. Another user owns it: read it for context, but do not post to it or change it.\n\nCount the invoices`,
+      'Go on',
+    ]);
+    expect(executions[0]!.request.options.title).toBe('Count the invoices');
+  });
+
   it('does not run Amp for a message in the Space chat', async () => {
     const agent = createAgent(new Set([mineId, spaceId]));
     await agent.loadSession({ sessionId: spaceId, cwd: '/work', mcpServers: [] });
