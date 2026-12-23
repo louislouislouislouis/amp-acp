@@ -257,7 +257,8 @@ AMP_ACP_SPACES='https://ampcode.com/threads/T-<space-id>=acme/web' amp-acp
 - A thread you created continues in place: amp-acp checks `id:<thread> author:me` and the thread's executor, then runs `amp threads continue <thread>` on its orb. Amp forwards your message to the Space.
 - A message in another user's Space thread starts a **new** thread of yours in the same Space (`amp -x --orb-execute --space <Space> --project <project>`), with a link to the thread it came from. Later messages continue that new thread.
 - The Amp CLI cannot post in the chat of a Space you do not own. A message in the Space session runs no Amp turn; amp-acp answers with what you can do instead.
-- New sessions get an **Amp Space** option. Pick a Space before the first message, and the first turn starts a thread of yours in that Space, on an orb.
+- New sessions get an **Amp Space** option. Pick a Space before the first message, and the first turn starts a thread of yours in that Space, on an orb. Set `AMP_ACP_DEFAULT_SPACE` to a Space ID or URL to start every new session there; a client that hides the option can then run one agent per Space.
+- Replays and `/sync` show the Space's worker reports as Markdown: the person's message as a quote, and the thread's answer as text.
 - `/sync` shows the messages Amp added to the session's threads since you last looked, without an Amp turn. amp-acp also shows them at the start of each turn in a session over a `T-…` thread. Clients that drop updates outside a turn need this, because Amp has no push.
 - When the client is T3 Code, amp-acp puts the T3 thread of each Space session in a thread group named after the Space, through T3's `acp-mcp-call`. T3 needs **Labs › Thread groups** on and accepts the call only during a turn, so the group appears after the first message or `/sync`.
 

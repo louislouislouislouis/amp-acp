@@ -189,6 +189,17 @@ interface ExportedBlock {
 }
 
 const POST_MARKER = /<post id="[^"]*" \/>/g;
+const QUOTED_MESSAGE = /<user_message[^>]*>\n?([\s\S]*?)\n?<\/user_message>/g;
+const FINAL_ANSWER = /<\/?final_answer[^>]*>\n?/g;
+
+/** Worker reports wrap a person's message and the thread's answer in tags; show them as Markdown. */
+function readableSpaceText(text: string): string {
+  return text
+    .replace(POST_MARKER, '')
+    .replace(QUOTED_MESSAGE, (_, quoted: string) => quoted.trim().split('\n').map((line) => `> ${line}`.trimEnd()).join('\n'))
+    .replace(FINAL_ANSWER, '')
+    .trim();
+}
 
 /**
  * Space agents talk through the `post` tool, and user messages carry `<post>` markers.
@@ -205,11 +216,18 @@ export function spacePostsAsText(messages: ExportedThreadMessage[]): ExportedThr
       }
       if (block?.type === 'tool_result' && posts.has(block.toolUseID)) return [];
       if (message.role === 'user' && block?.type === 'text' && typeof block.text === 'string') {
-        const text = block.text.replace(POST_MARKER, '').trim();
+        const text = readableSpaceText(block.text);
         return text ? [{ ...block, text }] : [];
       }
       return [block];
     });
-    return { ...message, content };
+    // Clients join text blocks without a break.
+    const texts = content.filter((block) => block?.type === 'text');
+    const last = texts.at(-1);
+    return {
+      ...message,
+      content: message.role !== 'user' ? content : content.map((block) =>
+        block?.type === 'text' && block !== last && typeof block.text === 'string' ? { ...block, text: `${block.text}\n\n` } : block),
+    };
   });
 }

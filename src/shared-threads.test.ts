@@ -409,6 +409,32 @@ describe('Space threads', () => {
     expect(listed.sessions.filter((row) => row.sessionId === newId)).toEqual([]);
   });
 
+  it('starts new sessions in the default Space', async () => {
+    process.env.AMP_ACP_DEFAULT_SPACE = `https://ampcode.com/threads/${spaceId}`;
+    try {
+      const agent = createAgent();
+      const session = await agent.newSession({ cwd: '/work', mcpServers: [] });
+      await agent.prompt({ sessionId: session.sessionId, prompt: [{ type: 'text', text: 'Fix the bug' }] });
+      expect(executions[0]!.request.options).toMatchObject({ executor: 'orb', space: spaceId, project: 'acme/web' });
+    } finally {
+      delete process.env.AMP_ACP_DEFAULT_SPACE;
+    }
+  });
+
+  it('shows worker reports as Markdown', () => {
+    const [report] = spacePostsAsText([{
+      role: 'user',
+      content: [
+        { type: 'text', text: 'Worker report: A person wrote to the worker.\n\n<user_message from="@user_1" role="owner">\nBuild a map\nof services\n</user_message>' },
+        { type: 'text', text: '<final_answer>\nDone.\n</final_answer>' },
+      ],
+    }]);
+    expect(report!.content).toEqual([
+      { type: 'text', text: 'Worker report: A person wrote to the worker.\n\n> Build a map\n> of services\n\n' },
+      { type: 'text', text: 'Done.' },
+    ]);
+  });
+
   it('refuses a stored in-place session once the thread is no longer the user\'s', async () => {
     const first = createAgent();
     await first.loadSession({ sessionId: mineId, cwd: '/work', mcpServers: [] });

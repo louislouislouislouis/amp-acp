@@ -634,6 +634,12 @@ export class AmpAcpAgent {
     const sessionId = `S-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
     const session = this.freshSession(params);
+    // A client can run one agent per Space, each starting its new threads there.
+    const defaultSpace = spaceIds(process.env.AMP_ACP_DEFAULT_SPACE ?? '')[0];
+    if (defaultSpace) {
+      session.space = defaultSpace;
+      session.executor = 'orb';
+    }
     this.sessions.set(sessionId, session);
     await this.persistSessionQuiet(sessionId, session);
 
@@ -668,6 +674,7 @@ export class AmpAcpAgent {
       console.error(`[acp] loaded session ${params.sessionId} -> thread ${session.threadId}`);
     }
     session.t3Mcp = findT3McpServer(params.mcpServers) ?? session.t3Mcp;
+    if (isSharedSessionId(params.sessionId)) await this.sessionSpace(params.sessionId, session);
 
     // A shared session replays the other user's thread, then the user's own continuation.
     const shared = isSharedSessionId(params.sessionId);
