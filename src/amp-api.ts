@@ -380,3 +380,12 @@ export function ampApiFromEnv(): AmpApi | undefined {
   const file = process.env.AMP_ACP_API_TOKEN_FILE?.trim();
   return file ? new AmpApi(() => readFileSync(file, 'utf8').trim()) : undefined;
 }
+
+/**
+ * The API client for event streams only. `AMP_ACP_EVENTS_TOKEN_FILE` lets live
+ * follow stream events while turns and history keep using the CLI.
+ */
+export function ampEventsApiFromEnv(): AmpApi | undefined {
+  const file = process.env.AMP_ACP_EVENTS_TOKEN_FILE?.trim();
+  return file ? new AmpApi(() => readFileSync(file, 'utf8').trim()) : ampApiFromEnv();
+}

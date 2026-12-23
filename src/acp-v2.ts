@@ -7,6 +7,7 @@ import {
   agent,
 } from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import type * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
+import { RequestError } from '@agentclientprotocol/sdk';
 import type {
   CancelNotification,
   InitializeRequest,
@@ -15,12 +16,13 @@ import type {
   NewSessionResponse,
   PromptRequest,
   PromptResponse,
+  SessionConfigOption,
   SessionNotification,
   SessionUpdate,
 } from '@agentclientprotocol/sdk/unstable';
 import packageJson from '../package.json';
 import type { AcpClient } from './acp-client.js';
-import { ampApiFromEnv } from './amp-api.js';
+import { ampEventsApiFromEnv } from './amp-api.js';
 import { isAmpThreadId } from './amp-transport.js';
 import { LiveFollow, StreamLiveFollow, type Follow } from './live-follow.js';
 import { AmpAcpAgent, preparePrompt } from './server.js';
@@ -99,7 +101,7 @@ function messageIdFor(sessionId: string): string {
 /** Live follow is opt-in. With an API token it streams events; otherwise it polls the CLI. */
 function createLiveFollow(): Follow | undefined {
   if (process.env.AMP_ACP_LIVE_FOLLOW !== '1') return undefined;
-  const api = ampApiFromEnv();
+  const api = ampEventsApiFromEnv();
   return api ? new StreamLiveFollow(api) : new LiveFollow();
 }
 
@@ -117,6 +119,8 @@ export class AcpV2Adapter {
   private connection?: AgentConnection;
   private readonly inner: AmpAcpAgent;
   private readonly inflightBySession = new Map<string, number>();
+  /** Sessions replaying history, whose user messages pass through. */
+  private readonly replaying = new Set<string>();
   private readonly live = createLiveFollow();
 
   constructor() {
@@ -200,13 +204,26 @@ export class AcpV2Adapter {
   }
 
   private async resumeSession(request: v2.ResumeSessionRequest): Promise<v2.ResumeSessionResponse> {
-    const session = await this.inner.resumeSession({
-      sessionId: request.sessionId,
-      cwd: request.cwd,
-      mcpServers: toV1McpServers(request.mcpServers),
-    });
+    const params = { sessionId: request.sessionId, cwd: request.cwd, mcpServers: toV1McpServers(request.mcpServers) ?? [] };
+    const replayFrom = (request as { replayFrom?: { type?: string } | null }).replayFrom;
+    if (replayFrom && replayFrom.type !== 'start') {
+      throw RequestError.invalidParams(undefined, `Unsupported replayFrom: ${replayFrom.type}`);
+    }
+    let configOptions: SessionConfigOption[] | undefined | null;
+    if (replayFrom) {
+      // v2 has no session/load: clients import a session by resuming it with a replay from the start.
+      this.replaying.add(request.sessionId);
+      try {
+        configOptions = (await this.inner.loadSession(params)).configOptions;
+      } finally {
+        this.replaying.delete(request.sessionId);
+      }
+      await this.sendUpdate(request.sessionId, { sessionUpdate: 'state_update', state: 'idle', ...this.background(request.sessionId) } as v2.SessionUpdate);
+    } else {
+      configOptions = (await this.inner.resumeSession(params)).configOptions;
+    }
     this.startFollowing(request.sessionId);
-    return { configOptions: toAcpV2ConfigOptions(session.configOptions) };
+    return { configOptions: toAcpV2ConfigOptions(configOptions) };
   }
 
   private startFollowing(sessionId: string): void {
@@ -258,7 +275,7 @@ export class AcpV2Adapter {
       messageId,
       content: { type: 'text', text },
     });
-    await this.sendUpdate(request.sessionId, { sessionUpdate: 'state_update', state: 'running' });
+    await this.sendUpdate(request.sessionId, { sessionUpdate: 'state_update', state: 'running', ...this.background(request.sessionId) } as v2.SessionUpdate);
 
     void this.inner
       .prompt({
@@ -324,7 +341,7 @@ export class AcpV2Adapter {
     const update = notification.update;
     // The v2 facade emits the user message itself so the prompt response and
     // the echoed message always share one messageId.
-    if (update.sessionUpdate === 'user_message_chunk') return;
+    if (update.sessionUpdate === 'user_message_chunk' && !this.replaying.has(notification.sessionId)) return;
 
     await this.sendUpdate(notification.sessionId, toAcpV2Update(update));
   }

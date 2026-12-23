@@ -383,6 +383,8 @@ The v2 adapter keeps the existing session, model, queue, and Amp transport behav
 - v1 `plan` updates become v2 `plan_update`; v1 `tool_call` updates become v2 `tool_call_update`.
 - `session/resume`, `session/close`, `session/list`, and `session/set_config_option` forward to the existing implementation. Listing discovers adapter-persisted sessions, with working-directory filtering, titles, timestamps, and cursor pagination; it does not enumerate all Amp account threads.
 
+ACP v2 has no `session/load`. A client imports or reopens a session with `session/resume` and `replayFrom: { "type": "start" }`: the bridge replays the thread's history, user messages included, then sends a `state_update` before it answers. Other `replayFrom` values are rejected.
+
 v1 remains the default and is unchanged for Zed, Lody, and other clients that negotiate ACP v1. The v2 adapter is a compatibility bridge, not yet a native v2 implementation: Amp's internal queue and cancellation still drive turns, and there is no v2-native steering or persisted plan identity. The v2 bridge does not register or advertise the v1 `amp-acp/thread-lifecycle` and `amp-acp/steering` extensions. Execution failures use its existing error-notice and idle-state path with stop reason `refusal`; `session/prompt` still returns a `messageId` immediately.
 
 #### Live threads
@@ -394,11 +396,12 @@ AMP_ACP_PROTOCOL=v2 AMP_ACP_LIVE_FOLLOW=1 amp-acp
 ```
 
 - A session is followed once it has an Amp thread: after `session/resume`, or after its first turn. A session over a shared thread or a Space follows that thread until it continues in a thread of its own.
-- With `AMP_ACP_API_TOKEN_FILE`, orb threads and Spaces are followed through their event stream, so changes arrive as they happen. The token needs `amp.api:threads.contents:read`.
+- With `AMP_ACP_API_TOKEN_FILE`, or `AMP_ACP_EVENTS_TOKEN_FILE` to use the token for following only, orb threads and Spaces are followed through their event stream, so changes arrive as they happen. The token needs `amp.api:threads.meta:read` and `amp.api:threads.contents:read`.
 - Without a token, or for a thread without an event stream (local threads), changes are detected with `amp threads list`, one call for all sessions, every 4 seconds (`AMP_ACP_FOLLOW_INTERVAL_MS`, minimum 2000). `amp threads export` runs for a thread only when it changed or is still running.
 - The turn is reported as `state_update` `running`, the new messages and tool calls, then `idle`, or `requires_action` when Amp waits for approval.
 - Messages sent from elsewhere arrive as a quoted agent message, because clients drop user messages they did not send.
 - `state_update` carries `background: [{ "type": "amp_thread_watch" }]` while a session is followed, so clients that close idle sessions can keep this one open.
+- T3 Code shows such a burst as a new run marked "Background activity updated". It accepts them only after the session ran one turn in the current agent process, so send one message, or `/sync`, after opening a thread.
 
 Off by default. Text arrives per complete message, not per token, and a very large thread is read less often because its export takes longer.
 
