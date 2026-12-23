@@ -1546,6 +1546,8 @@ export class AmpAcpAgent {
       env[INSTRUCTIONS_ENV_VAR] = await this.hiddenInstructionsStore.write(params.sessionId, split.hiddenInstructions ?? '');
       pluginReadyTimeout = DEFAULT_PLUGIN_READY_TIMEOUT_SEC;
     }
+    // A cancel during the waits above came before the transport could listen for it.
+    if (turn.controller.signal.aborted) return { stopReason: 'cancelled' };
 
     if (transport.name === 'cli') s.processStarted = true;
     // Effort needs a model, and explicit models always run through the CLI.

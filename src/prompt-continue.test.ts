@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { AmpExecutionOptions, AmpExecutionRequest, AmpTransport } from './amp-transport.js';
 import { FileThreadMappingStore, type AmpThreadMapping } from './thread-mapping-store.js';
+import { installHiddenInstructionsPlugin } from './hidden-instructions.js';
 
 const capturedCalls: { options: Record<string, unknown> }[] = [];
 const threadId = 'T-01a03c00-e608-7007-8181-5c1cc56757be';
@@ -271,6 +272,33 @@ describe('AmpAcpAgent prompt() continue option', () => {
       value: 'bypass',
     })).resolves.toMatchObject({ configOptions: expect.any(Array) });
     expect(agent.sessions.get(session.sessionId)?.processStarted).toBe(false);
+  });
+
+  it('does not start Amp when the turn is cancelled while hidden instructions are written', async () => {
+    const pluginDir = await mkdtemp(path.join(os.tmpdir(), 'amp-acp-plugin-'));
+    installHiddenInstructionsPlugin(pluginDir);
+    let executions = 0;
+    const transport: AmpTransport = {
+      name: 'cli',
+      async *execute(request) {
+        executions++;
+        request.signal.throwIfAborted();
+        yield { type: 'result', subtype: 'success', is_error: false };
+      },
+    };
+    agent = new AmpAcpAgent(mockClient, transport, { ...noDiscovery, hiddenInstructionsPluginDir: pluginDir });
+    const session = await agent.newSession({ cwd: '/tmp', mcpServers: [] });
+    const prompt = agent.prompt({
+      sessionId: session.sessionId,
+      prompt: [{ type: 'text', text: '<t3_code_instructions>x</t3_code_instructions>\n<user_request>hello</user_request>' }],
+    });
+    while (!agent.sessions.get(session.sessionId)?.active) await Promise.resolve();
+    await agent.cancel({ sessionId: session.sessionId });
+
+    expect((await prompt).stopReason).toBe('cancelled');
+    expect(executions).toBe(0);
+    expect(agent.sessions.get(session.sessionId)?.processStarted).toBe(false);
+    await rm(pluginDir, { recursive: true, force: true });
   });
 
   it('preserves rejected permission changes through cancellation and restart', async () => {
