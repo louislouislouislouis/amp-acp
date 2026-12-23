@@ -120,6 +120,7 @@ Clients that advertise `clientCapabilities.auth.terminal: true` receive a standa
 - **Session resume** — `session/load` reattaches to the underlying Amp thread after amp-acp restarts, so ACP clients can reopen earlier sessions
 - **Session metadata** — each session publishes a title derived from the first prompt (60 characters, whitespace collapsed) and an `updatedAt` timestamp after every turn via `session_info_update`; both are persisted with the session mapping and restored on load or resume
 - **Session discovery and lifecycle** — `session/list` returns persisted sessions (including new sessions that have not started an Amp thread yet), while `session/delete` and `session/close` cancel active and queued work. Delete removes only amp-acp's local mapping; the Amp thread itself is retained
+- **Threads shared with you** — set `AMP_ACP_SHARED_THREADS` to list other users' Amp threads in `session/list`, read them, and continue from them in a thread of your own. See [Threads shared with you](#threads-shared-with-you)
 - **Native thread lifecycle** — ACP clients can persist Amp's durable thread ID and archive or unarchive that exact thread
 - **Native steering** — local CLI sessions keep the Amp process alive across cancellation and send the replacement prompt with Amp's `steer` marker instead of queuing it as ordinary input
 - **Token usage** — each `session/prompt` answers with the turn's token usage (`PromptResponse.usage`: input, output, cache reads and writes), counted from the usage Amp reports for each model response
@@ -228,6 +229,20 @@ amp-acp advertises `sessionCapabilities.list`, `delete`, `close`, and `resume`.
 - `session/delete` does the same cancellation and removes the local mapping. It does **not** delete or archive the underlying Amp thread; the thread remains available through the Amp CLI. Delete and close are idempotent, including for unknown session IDs.
 
 Deleting a session also makes later `session/load` and `session/resume` calls fail with an unknown-session error until a new mapping is created.
+
+### Threads shared with you
+
+Amp does not list threads that other people share with you, but you can read them by ID. Set `AMP_ACP_SHARED_THREADS` to an `amp threads search` query, such as `author:robert after:30d`, or to `1` for `after:14d`:
+
+```bash
+AMP_ACP_SHARED_THREADS='author:robert after:30d' amp-acp
+```
+
+- `session/list` adds the matching threads you did not create, as `Shared: <title>`. The session ID is the Amp thread ID. amp-acp runs `amp threads search` twice: once with the query, once with `author:me` appended, and drops the threads in the second list.
+- `session/load` and `session/resume` open such an ID without a stored mapping. Load replays the thread from `amp threads export`. Space `post` calls replay as agent text.
+- The first prompt starts a **new** Amp thread that you own. amp-acp prefixes it with a link to the shared thread, so Amp reads it for context. Later prompts continue that new thread. amp-acp never writes to the shared thread.
+- After a restart, `session/load` replays the shared thread, then your continuation.
+- `session/delete` removes only the local record.
 
 ### Amp execution transport
 

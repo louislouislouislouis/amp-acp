@@ -60,6 +60,16 @@ import {
 } from './turn-events.js';
 import { createAcpConversionState, toAcpNotifications, type AcpConversionState } from './to-acp.js';
 import { exportThreadDetails, exportThreadHistory, historyToNotifications, type ThreadHistoryExporter } from './thread-history.js';
+import {
+  SHARED_TITLE_PREFIX,
+  findSharedThreads,
+  isSharedSessionId,
+  searchThreadsWithCli,
+  sharedThreadsQuery,
+  spacePostsAsText,
+  withSharedThreadReference,
+  type ThreadSearch,
+} from './shared-threads.js';
 import path from 'node:path';
 import packageJson from '../package.json';
 
@@ -472,6 +482,8 @@ interface AmpAcpAgentOptions {
   discoverPluginModes?: (cwd: string) => PluginAgentMode[];
   /** Override model discovery; tests pass a stub to isolate from the Amp CLI. */
   discoverModels?: (cwd: string) => DiscoveredAmpModel[];
+  /** Thread search behind shared-thread listing; tests pass a stub. */
+  searchThreads?: ThreadSearch;
 }
 
 export class AmpAcpAgent {
@@ -487,6 +499,7 @@ export class AmpAcpAgent {
   private replayRetry: { attempts: number; delayMs: number };
   private discoverPluginModes: (cwd: string) => PluginAgentMode[];
   private discoverModels: (cwd: string) => DiscoveredAmpModel[];
+  private searchThreads: ThreadSearch;
 
   constructor(
     client: AcpClient,
@@ -503,6 +516,7 @@ export class AmpAcpAgent {
     this.replayRetry = options.replayRetry ?? { attempts: 5, delayMs: 2000 };
     this.discoverPluginModes = options.discoverPluginModes ?? discoverPluginModesFromDir;
     this.discoverModels = options.discoverModels ?? discoverModelsFromCli;
+    this.searchThreads = options.searchThreads ?? searchThreadsWithCli;
   }
 
   async initialize(request: InitializeRequest): Promise<InitializeResponseWithAgentInfo> {
@@ -562,26 +576,7 @@ export class AmpAcpAgent {
   async newSession(params: NewSessionRequest): Promise<NewSessionResponse> {
     const sessionId = `S-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
-    const mcpConfig = convertAcpMcpServersToAmpConfig(params.mcpServers);
-    const cwd = params.cwd || process.cwd();
-
-    const session: SessionState = {
-      threadId: null,
-      active: null,
-      queue: [],
-      steerNextPrompt: false,
-      processStarted: false,
-      mode: 'default',
-      models: this.discoverModels(cwd),
-      agentModes: this.discoverPluginModes(cwd).map(agentModeToModel),
-      effort: 'auto',
-      executor: process.env.AMP_ACP_DEFAULT_EXECUTOR === 'orb' ? 'orb' : 'local',
-      mcpConfig,
-      cwd,
-      mcpStatuses: new Map(),
-      updatedAt: new Date().toISOString(),
-      acpState: createAcpConversionState(),
-    };
+    const session = this.freshSession(params);
     this.sessions.set(sessionId, session);
     await this.persistSessionQuiet(sessionId, session);
 
@@ -611,38 +606,43 @@ export class AmpAcpAgent {
     let session = this.sessions.get(params.sessionId);
 
     if (!session) {
-      const mapping = await this.threadStore.load(params.sessionId);
-      if (!mapping) {
-        throw RequestError.invalidParams(undefined, `No durable Amp thread mapping for ACP session ${params.sessionId}`);
-      }
-      session = this.sessionFromMapping(mapping, params);
+      session = await this.restoreSession(params);
       this.sessions.set(params.sessionId, session);
-      console.error(`[acp] loaded session ${params.sessionId} -> thread ${mapping.threadId}`);
+      console.error(`[acp] loaded session ${params.sessionId} -> thread ${session.threadId}`);
     }
 
-    if (session.threadId) {
-      try {
-        const thread = await exportThreadDetails(
-          this.exportThread,
-          session.threadId,
-          session.cwd,
-          this.replayRetry.attempts,
-          this.replayRetry.delayMs,
-        );
-        const exportedTitle = thread.title
-          ?.replace(/\s+/g, ' ')
-          .trim()
-          .slice(0, MAX_SESSION_TITLE_LENGTH)
-          .trim();
-        if (exportedTitle) session.title = exportedTitle;
-        if (thread.updatedAt) session.updatedAt = thread.updatedAt;
-        for (const notification of historyToNotifications(thread.messages, params.sessionId, createAcpConversionState())) {
-          await this.client.sessionUpdate(notification);
+    // A shared session replays the other user's thread, then the user's own continuation.
+    const shared = isSharedSessionId(params.sessionId);
+    const threadIds = [...(shared ? [params.sessionId] : []), ...(session.threadId ? [session.threadId] : [])];
+    if (threadIds.length > 0) {
+      const state = createAcpConversionState();
+      for (const threadId of threadIds) {
+        try {
+          const thread = await exportThreadDetails(
+            this.exportThread,
+            threadId,
+            session.cwd,
+            this.replayRetry.attempts,
+            this.replayRetry.delayMs,
+          );
+          const exportedTitle = thread.title
+            ?.replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, MAX_SESSION_TITLE_LENGTH)
+            .trim();
+          if (exportedTitle && threadId === threadIds[0]) {
+            session.title = shared ? `${SHARED_TITLE_PREFIX}${exportedTitle}` : exportedTitle;
+          }
+          if (thread.updatedAt) session.updatedAt = thread.updatedAt;
+          const messages = threadId === params.sessionId && shared ? spacePostsAsText(thread.messages) : thread.messages;
+          for (const notification of historyToNotifications(messages, params.sessionId, state)) {
+            await this.client.sessionUpdate(notification);
+          }
+        } catch (e) {
+          // History replay is best-effort: the thread still continues correctly
+          // without it, so a failed export must not fail the load.
+          console.error('[acp] failed to replay thread history', e);
         }
-      } catch (e) {
-        // History replay is best-effort: the thread still continues correctly
-        // without it, so a failed export must not fail the load.
-        console.error('[acp] failed to replay thread history', e);
       }
       await this.publishSessionInfo(params.sessionId, session);
     }
@@ -664,6 +664,35 @@ export class AmpAcpAgent {
     return {
       configOptions: buildSessionConfigOptions(session),
     };
+  }
+
+  private freshSession(params: { cwd?: string | null; mcpServers?: NewSessionRequest['mcpServers'] }): SessionState {
+    const cwd = params.cwd || process.cwd();
+    return {
+      threadId: null,
+      active: null,
+      queue: [],
+      steerNextPrompt: false,
+      processStarted: false,
+      mode: 'default',
+      models: this.discoverModels(cwd),
+      agentModes: this.discoverPluginModes(cwd).map(agentModeToModel),
+      effort: 'auto',
+      executor: process.env.AMP_ACP_DEFAULT_EXECUTOR === 'orb' ? 'orb' : 'local',
+      mcpConfig: convertAcpMcpServersToAmpConfig(params.mcpServers ?? []),
+      cwd,
+      mcpStatuses: new Map(),
+      updatedAt: new Date().toISOString(),
+      acpState: createAcpConversionState(),
+    };
+  }
+
+  /** A stored session, or a new one over a thread another user shared. */
+  private async restoreSession(params: ResumeSessionRequest | LoadSessionRequest): Promise<SessionState> {
+    const mapping = await this.threadStore.load(params.sessionId);
+    if (mapping) return this.sessionFromMapping(mapping, params);
+    if (isSharedSessionId(params.sessionId)) return this.freshSession(params);
+    throw RequestError.invalidParams(undefined, `No durable Amp thread mapping for ACP session ${params.sessionId}`);
   }
 
   private sessionFromMapping(
@@ -773,11 +802,7 @@ export class AmpAcpAgent {
   }
 
   async resumeSession(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
-    const mapping = await this.threadStore.load(params.sessionId);
-    if (!mapping) {
-      throw RequestError.invalidParams(undefined, `No durable Amp thread mapping for ACP session ${params.sessionId}`);
-    }
-    const session = this.sessionFromMapping(mapping, params);
+    const session = await this.restoreSession(params);
     this.sessions.set(params.sessionId, session);
     await this.publishSessionInfo(params.sessionId, session);
     setImmediate(async () => {
@@ -916,6 +941,10 @@ export class AmpAcpAgent {
       ...(mapping.title ? { title: mapping.title } : {}),
       ...(mapping.updatedAt ? { updatedAt: mapping.updatedAt } : {}),
     }));
+    if (offset === 0) {
+      const known = new Set(mappings.map((mapping) => mapping.sessionId));
+      sessions.push(...(await this.listSharedSessions(params.cwd)).filter((session) => !known.has(session.sessionId)));
+    }
     const nextOffset = offset + page.length;
     return {
       sessions,
@@ -923,8 +952,27 @@ export class AmpAcpAgent {
     };
   }
 
+  /** Threads other users share, opt-in with `AMP_ACP_SHARED_THREADS`. A failed search lists none. */
+  private async listSharedSessions(cwd: string | null | undefined): Promise<SessionInfo[]> {
+    const query = sharedThreadsQuery();
+    if (!query) return [];
+    try {
+      const threads = await findSharedThreads(this.searchThreads, query, SESSION_LIST_PAGE_SIZE);
+      const sessionCwd = cwd && path.isAbsolute(cwd) ? cwd : process.cwd();
+      return threads.map((thread) => ({
+        sessionId: thread.id,
+        cwd: sessionCwd,
+        title: `${SHARED_TITLE_PREFIX}${thread.title?.trim() || thread.id}`,
+        ...(thread.updatedAt ? { updatedAt: thread.updatedAt } : {}),
+      }));
+    } catch (e) {
+      console.error('[acp] failed to list shared threads', e);
+      return [];
+    }
+  }
+
   async deleteSession(params: DeleteSessionRequest): Promise<DeleteSessionResponse> {
-    if (!isAcpSessionId(params.sessionId)) {
+    if (!isAcpSessionId(params.sessionId) && !isSharedSessionId(params.sessionId)) {
       throw RequestError.invalidParams(undefined, `Invalid ACP session ID: ${params.sessionId}`);
     }
     const session = this.sessions.get(params.sessionId);
@@ -1087,7 +1135,12 @@ export class AmpAcpAgent {
     s: SessionState,
     turn: ActiveTurn,
   ): Promise<PromptResponse> {
-    const { textInput, content, hasImages } = preparePrompt(params.prompt);
+    const shared = isSharedSessionId(params.sessionId);
+    if (shared && s.threadId === params.sessionId) {
+      throw RequestError.internalError(undefined, `Refusing to write to shared Amp thread ${params.sessionId}`);
+    }
+    const prompt = shared && !s.threadId ? withSharedThreadReference(params.prompt, params.sessionId) : params.prompt;
+    const { textInput, content, hasImages } = preparePrompt(prompt);
     if (!s.title) s.title = titleFromPrompt(params.prompt);
 
     const transport = s.executor === 'orb' ? this.orbTransport : this.transport;
@@ -1119,7 +1172,7 @@ export class AmpAcpAgent {
 
     if (s.threadId) {
       options.continue = s.threadId;
-    } else if (process.env.AMP_ACP_CONTINUE_LATEST) {
+    } else if (process.env.AMP_ACP_CONTINUE_LATEST && !shared) {
       options.continue = true;
       console.error('[acp] AMP_ACP_CONTINUE_LATEST set; continuing latest thread on this installation');
       if (s.model || effort) {
@@ -1157,6 +1210,9 @@ export class AmpAcpAgent {
           }
           if (s.threadId && s.threadId !== message.session_id) {
             throw new Error(`Amp changed thread ID from ${s.threadId} to ${message.session_id}`);
+          }
+          if (shared && message.session_id === params.sessionId) {
+            throw new Error(`Amp ran a turn in shared thread ${params.sessionId}`);
           }
           if (!s.threadId) {
             s.threadId = message.session_id;
