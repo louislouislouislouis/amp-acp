@@ -25,6 +25,8 @@ export interface FollowSource {
 export interface FollowSink {
   update(update: SessionUpdate): Promise<void>;
   state(state: FollowState): Promise<void>;
+  /** Rewrites messages before they are shown, such as a Space's posts. */
+  view?(messages: ExportedThreadMessage[]): ExportedThreadMessage[];
 }
 
 const TERMINAL_RUN_STATUS = new Set(['done', 'error', 'cancelled', 'rejected-by-user']);
@@ -106,6 +108,14 @@ export class ThreadFollower {
     this.nextReadAt = 0;
   }
 
+  skip(messageId: string): void {
+    this.seen.add(messageId);
+  }
+
+  private shown(message: ExportedThreadMessage): ExportedThreadMessage[] {
+    return this.sink.view ? this.sink.view([message]) : [message];
+  }
+
   async tick(marker: string | undefined): Promise<void> {
     if (this.ownTurn || marker === undefined) return;
     const pending = this.open !== 'idle' || this.settling || !this.baselined;
@@ -166,7 +176,7 @@ export class ThreadFollower {
         return [{ ...block, run: { status: 'done', result: typeof error === 'string' ? error : JSON.stringify(error) } }];
       });
       if (content.length === 0) continue;
-      for (const notification of historyToNotifications([{ ...message, content }], '', this.conversion)) {
+      for (const notification of historyToNotifications(this.shown({ ...message, content }), '', this.conversion)) {
         updates.push(quoteOutsideMessage(notification.update));
       }
     }
@@ -268,6 +278,8 @@ export interface Follower {
   readonly threadId: string;
   beginOwnTurn(): void;
   endOwnTurn(): void;
+  /** The client sent this message itself and shows it already. */
+  skip(messageId: string): void;
 }
 
 export interface Follow {
@@ -312,6 +324,14 @@ export class StreamFollower implements Follower {
   endOwnTurn(): void {
     this.ownTurn = false;
     this.cutoff = this.now();
+  }
+
+  skip(messageId: string): void {
+    this.seen.add(messageId);
+  }
+
+  private shown(message: ExportedThreadMessage): ExportedThreadMessage[] {
+    return this.sink.view ? this.sink.view([message]) : [message];
   }
 
   stop(): void {
@@ -359,7 +379,7 @@ export class StreamFollower implements Follower {
       this.open = 'running';
       await this.sink.state('running');
     }
-    for (const notification of historyToNotifications([{ ...message, content }], '', this.conversion)) {
+    for (const notification of historyToNotifications(this.shown({ ...message, content }), '', this.conversion)) {
       await this.sink.update(quoteOutsideMessage(notification.update));
     }
   }

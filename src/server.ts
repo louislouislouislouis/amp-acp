@@ -108,7 +108,9 @@ import {
 } from './shared-threads.js';
 import { findT3McpServer, groupT3Thread, type GroupT3Thread, type T3McpServer } from './t3-groups.js';
 import { quoteOutsideMessage } from './live-follow.js';
+import { postSpaceChatMessage, spaceChatWriteEnabled } from './space-chat.js';
 import {
+  containsClientInstructions,
   HiddenInstructionsStore,
   INSTRUCTIONS_ENV_VAR,
   installHiddenInstructionsPlugin,
@@ -688,6 +690,8 @@ interface AmpAcpAgentOptions {
   searchThreads?: ThreadSearch;
   /** Puts a T3 thread in a group; tests pass a stub. */
   groupT3Thread?: GroupT3Thread;
+  /** Posts to a Space chat (`AMP_ACP_SPACE_CHAT_WRITE=1`); tests pass a stub. */
+  postSpaceChat?: (spaceId: string, text: string) => Promise<{ messageId: string }>;
   /** Override system plugin directory used for hidden client instructions; mainly for tests. */
   hiddenInstructionsPluginDir?: string;
 }
@@ -716,6 +720,9 @@ export class AmpAcpAgent {
   /** Space of each Space thread seen in a listing. */
   private spaceOfThread = new Map<string, string>();
   private groupThread: GroupT3Thread;
+  private postSpaceChat: (spaceId: string, text: string) => Promise<{ messageId: string }>;
+  /** Space chat messages this agent posted, per session, so catch-up and live follow skip them. */
+  private posted = new Map<string, Set<string>>();
   private hiddenInstructionsPluginDir?: string;
   private hiddenInstructionsStore = new HiddenInstructionsStore();
 
@@ -739,6 +746,10 @@ export class AmpAcpAgent {
     this.discoverModels = options.discoverModels ?? discoverModelsFromCli;
     this.searchThreads = options.searchThreads ?? searchThreadsWithCli;
     this.groupThread = options.groupT3Thread ?? groupT3Thread;
+    this.postSpaceChat = options.postSpaceChat ?? ((spaceId, text) => postSpaceChatMessage(spaceId, text, {
+      // Any Amp CLI call refreshes the short-lived token the post reuses.
+      refreshToken: async () => { await this.searchThreads(`id:${spaceId}`, 1); },
+    }));
     this.hiddenInstructionsPluginDir = options.hiddenInstructionsPluginDir;
   }
 
@@ -1359,7 +1370,7 @@ export class AmpAcpAgent {
       return [];
     })));
     return spaces.flat().map((row) => {
-      const title = spaceThreadTitle(row);
+      const title = spaceThreadTitle(row, spaceChatWriteEnabled());
       this.listedTitles.set(row.thread.id, title);
       this.spaceTitles.set(row.spaceId, row.spaceTitle);
       this.spaceOfThread.set(row.thread.id, row.spaceId);
@@ -1456,6 +1467,33 @@ export class AmpAcpAgent {
     });
   }
 
+  /** Only the text the user typed reaches the Space chat, never T3's instructions. */
+  private async postInSpaceChat(params: PromptRequest, spaceId: string): Promise<PromptResponse> {
+    if (params.prompt.some((block) => block.type !== 'text')) {
+      throw RequestError.invalidParams(undefined, 'Only text can be posted in a Space chat.');
+    }
+    const text = userRequestText(params.prompt);
+    if (!text) return { stopReason: 'end_turn' };
+    if (containsClientInstructions(text)) {
+      throw RequestError.invalidParams(undefined, 'This message still holds T3 instructions, so it was not posted.');
+    }
+    if (/^\/[a-z][\w-]*(\s|$)/i.test(text)) {
+      await this.sendAgentText(params.sessionId, `Not posted: commands do not work in a Space chat. Only /sync does.`);
+      return { stopReason: 'end_turn' };
+    }
+    if (!spaceIds().includes(spaceId)) throw RequestError.internalError(undefined, `${spaceId} is not a configured Space`);
+    const { messageId } = await this.postSpaceChat(spaceId, text);
+    const posted = this.posted.get(params.sessionId) ?? new Set<string>();
+    posted.add(messageId);
+    this.posted.set(params.sessionId, posted);
+    console.error(`[acp] posted ${messageId} in Space chat ${spaceId}`);
+    return { stopReason: 'end_turn' };
+  }
+
+  postedMessageIds(sessionId: string): ReadonlySet<string> {
+    return this.posted.get(sessionId) ?? new Set();
+  }
+
   private async explainSpaceChat(sessionId: string): Promise<PromptResponse> {
     const startsHere = spaceIds(process.env.AMP_ACP_DEFAULT_SPACE ?? '')[0] === sessionId;
     await this.sendAgentText(sessionId, [
@@ -1485,7 +1523,11 @@ export class AmpAcpAgent {
         const seen = s.seen[threadId];
         s.seen[threadId] = settled;
         if (seen === undefined || seen >= settled) continue;
-        const fresh = thread.messages.slice(seen, settled);
+        const posted = this.postedMessageIds(sessionId);
+        // The client already shows what it posted.
+        const fresh = thread.messages.slice(seen, settled)
+          .filter((message) => !(message.role === 'user' && posted.has(String(message.protocolMessageID))));
+        if (fresh.length === 0) continue;
         const messages = threadId === sessionId && shared ? spacePostsAsText(fresh) : fresh;
         if (shown === 0) await this.sendAgentText(sessionId, '**New in Amp since you last looked**\n\n');
         for (const notification of historyToNotifications(messages, sessionId, createAcpConversionState())) {
@@ -1884,7 +1926,11 @@ export class AmpAcpAgent {
     // Plain sessions skip these lookups, so their turns start without delay.
     const space = s.space ?? (shared ? await this.sessionSpace(params.sessionId, s) : undefined);
     if (space) await this.groupInSpace(s, space);
-    if (space && space === params.sessionId && !s.threadId) return this.explainSpaceChat(params.sessionId);
+    if (space && space === params.sessionId && !s.threadId) {
+      if (!spaceChatWriteEnabled()) return this.explainSpaceChat(params.sessionId);
+      await this.catchUp(params.sessionId, s);
+      return this.postInSpaceChat(params, space);
+    }
     if (shared) await this.catchUp(params.sessionId, s);
     // Work that starts from a Space or one of its threads starts a new thread in that Space.
     const startsInSpace = space !== undefined && !s.threadId && !ownSource;
