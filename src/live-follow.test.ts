@@ -61,12 +61,13 @@ describe('ThreadFollower', () => {
     expect(t.log).toEqual(['state:running', 'agent_message_chunk:quick', 'state:idle']);
   });
 
-  test('keeps reading while running even when the listing marker is unchanged', async () => {
+  test('keeps reading while Amp works, even when the listing marker is unchanged, but shows nothing invisible', async () => {
     const t = setup({ messages: old, agentState: 'streaming' });
     await t.follower.tick('a');
-    t.set({ messages: old, agentState: 'idle' });
+    t.set({ messages: [...old, text('m3', 'assistant', 'done', 2_000)], agentState: 'idle' });
     await t.follower.tick('a');
-    expect(t.log).toEqual(['state:running', 'state:idle']);
+    expect(t.reads()).toBe(2);
+    expect(t.log).toEqual(['state:running', 'agent_message_chunk:done', 'state:idle']);
   });
 
   test('holds a partial assistant message until it is complete', async () => {
@@ -74,7 +75,7 @@ describe('ThreadFollower', () => {
     await t.follower.tick('a');
     t.set({ messages: [...old, text('m3', 'assistant', 'hal', 2_000, { state: { type: 'streaming' } })], agentState: 'streaming' });
     await t.follower.tick('b');
-    expect(t.log).toEqual(['state:running']);
+    expect(t.log).toEqual([]);
     t.set({ messages: [...old, text('m3', 'assistant', 'half no more', 2_000, { state: { type: 'complete' } })], agentState: 'idle' });
     await t.follower.tick('c');
     expect(t.log).toEqual(['state:running', 'agent_message_chunk:half no more', 'state:idle']);
@@ -196,6 +197,37 @@ describe('stream follower', () => {
       'agent_message_chunk:Checked.',
       'state:idle',
     ]);
+  });
+
+  test('opens no burst when only a worker report reaches a Space chat', async () => {
+    const events = source([
+      { type: 'agent_state', state: 'working' },
+      { type: 'message', cursor: 2, message: { messageID: 'M-w1', role: 'user', createdAt: at(5_000), content: [
+        { type: 'text', text: 'Worker report from https://ampcode.com/threads/T-1: A person wrote to the worker.' },
+        { type: 'text', text: 'Sent by thread `T-1`', hidden: true },
+      ] } } as ThreadEvent,
+      { type: 'message', cursor: 3, message: { messageID: 'M-a1', role: 'assistant', createdAt: at(5_100), content: [
+        { type: 'thinking', thinking: 'Nothing to post.' },
+        { type: 'tool_use', id: 'status-1', name: 'set_thread_status', input: { status: 'Read report' } },
+      ] } } as ThreadEvent,
+      { type: 'agent_state', state: 'idle' },
+    ]);
+    const { log, value } = sink();
+    const follower = new StreamFollower('T-1', events, { ...value, view: spaceChatView(true) }, () => {});
+    void follower.run();
+    await settle();
+    follower.stop();
+    expect(log).toEqual([]);
+  });
+
+  test('still reports an approval that Amp waits for', async () => {
+    const events = source([{ type: 'agent_state', state: 'awaiting-approval' }, { type: 'agent_state', state: 'idle' }]);
+    const { log, value } = sink();
+    const follower = new StreamFollower('T-1', events, value, () => {});
+    void follower.run();
+    await settle();
+    follower.stop();
+    expect(log).toEqual(['state:requires_action', 'state:idle']);
   });
 
   test('skips a message the client posted and shows only Space posts', async () => {

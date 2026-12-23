@@ -84,6 +84,8 @@ export class ThreadFollower {
   private cutoff: number;
   private nextReadAt = 0;
   private settling = false;
+  /** Amp is working, which the client may not see yet. */
+  private busy = false;
 
   constructor(
     readonly threadId: string,
@@ -118,7 +120,7 @@ export class ThreadFollower {
 
   async tick(marker: string | undefined): Promise<void> {
     if (this.ownTurn || marker === undefined) return;
-    const pending = this.open !== 'idle' || this.settling || !this.baselined;
+    const pending = this.open !== 'idle' || this.busy || this.settling || !this.baselined;
     if (marker === this.marker && !pending) return;
     if (this.now() < this.nextReadAt) return;
 
@@ -133,13 +135,15 @@ export class ThreadFollower {
     const { updates, complete } = this.collect(snapshot);
     const state = classifyAgentState(snapshot.agentState);
 
-    if ((updates.length > 0 || state !== 'idle') && this.open === 'idle') {
+    this.busy = state !== 'idle';
+    // Amp also works on things the client does not show: only visible updates or an approval open a burst.
+    if ((updates.length > 0 || state === 'requires_action') && this.open === 'idle') {
       this.open = 'running';
       await this.sink.state('running');
     }
     for (const update of updates) await this.sink.update(update);
     this.settling = !complete;
-    if (this.open === state || (state === 'idle' && !complete)) return;
+    if (this.open === 'idle' || this.open === state || (state === 'idle' && !complete)) return;
     this.open = state;
     await this.sink.state(state);
   }
@@ -355,9 +359,10 @@ export class StreamFollower implements Follower {
 
   private async handle(event: ThreadEvent): Promise<void> {
     if (event.type === 'agent_state') {
-      if (this.ownTurn) return;
       const state = classifyAgentState(event.state);
-      if (state === this.open) return;
+      if (this.ownTurn || state === this.open) return;
+      // Amp also works on things the client does not show: only an approval opens a burst by itself.
+      if (this.open === 'idle' && state !== 'requires_action') return;
       this.open = state;
       await this.sink.state(state);
       return;
@@ -375,13 +380,14 @@ export class StreamFollower implements Follower {
     });
     const created = message.createdAt ? Date.parse(message.createdAt) : NaN;
     if (this.ownTurn || content.length === 0 || created < this.cutoff) return;
+    const updates = historyToNotifications(this.shown({ ...message, content }), '', this.conversion)
+      .map((notification) => quoteOutsideMessage(notification.update));
+    if (updates.length === 0) return;
     if (this.open === 'idle') {
       this.open = 'running';
       await this.sink.state('running');
     }
-    for (const notification of historyToNotifications(this.shown({ ...message, content }), '', this.conversion)) {
-      await this.sink.update(quoteOutsideMessage(notification.update));
-    }
+    for (const update of updates) await this.sink.update(update);
   }
 }
 
