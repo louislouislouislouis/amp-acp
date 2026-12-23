@@ -931,7 +931,8 @@ export class AmpAcpAgent {
             }
           }
         }
-        session.seen[threadId] = settledLength(thread.messages);
+        // A reopen replays history the client does not show again, so only a first load counts it as seen.
+        session.seen[threadId] ??= settledLength(thread.messages);
         const messages = shared && threadId === sessionId ? spacePostsAsText(thread.messages) : thread.messages;
         for (const notification of historyToNotifications(messages, sessionId, state)) {
           await send(notification);
@@ -1488,15 +1489,21 @@ export class AmpAcpAgent {
   }
 
   /** After a turn, count the thread's messages as seen, so `/sync` does not show them again. */
-  private async markSeen(s: SessionState): Promise<void> {
-    const threadId = s.threadId;
+  private async markSeen(s: SessionState, sessionId?: string, threadId = s.threadId): Promise<void> {
     if (!threadId) return;
     try {
       const thread = await exportThreadDetails(this.exportThread, threadId, s.cwd, 1, 0);
       s.seen[threadId] = settledLength(thread.messages);
+      if (sessionId) await this.persistSessionQuiet(sessionId, s);
     } catch (e) {
       console.error(`[acp] failed to read thread ${threadId} after the turn`, e);
     }
+  }
+
+  /** Live follow showed what Amp added to the thread; `/sync` should not show it again. */
+  async markShown(sessionId: string, threadId: string): Promise<void> {
+    const s = this.sessions.get(sessionId);
+    if (s) await this.markSeen(s, sessionId, threadId);
   }
 
   /** Threads other users share, opt-in with `AMP_ACP_SHARED_THREADS`. A failed search lists none. */
@@ -2000,7 +2007,7 @@ export class AmpAcpAgent {
     } finally {
       s.updatedAt = new Date().toISOString();
       await this.publishSessionInfo(params.sessionId, s);
-      if (shared || s.space) void this.markSeen(s);
+      if (shared || s.space) void this.markSeen(s, params.sessionId);
     }
   }
 
