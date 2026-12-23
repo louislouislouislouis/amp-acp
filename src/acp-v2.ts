@@ -23,9 +23,9 @@ import type {
 import packageJson from '../package.json';
 import type { AcpClient } from './acp-client.js';
 import { ampEventsApiFromEnv } from './amp-api.js';
-import { isAmpThreadId } from './amp-transport.js';
+import { createAmpTransport, isAmpThreadId, type AmpTransport } from './amp-transport.js';
 import { LiveFollow, StreamLiveFollow, type Follow } from './live-follow.js';
-import { AmpAcpAgent, preparePrompt } from './server.js';
+import { AmpAcpAgent, preparePrompt, type AmpAcpAgentOptions } from './server.js';
 import { spaceChatView, spaceIds } from './shared-threads.js';
 
 const PACKAGE_VERSION: string = packageJson.version;
@@ -124,12 +124,12 @@ export class AcpV2Adapter {
   private readonly replaying = new Set<string>();
   private readonly live = createLiveFollow();
 
-  constructor() {
+  constructor(options: { transport?: AmpTransport; agentOptions?: AmpAcpAgentOptions } = {}) {
     const fakeClient: AcpClient = {
       sessionUpdate: (notification) => this.sendV1Notification(notification),
       notify: async () => {},
     };
-    this.inner = new AmpAcpAgent(fakeClient);
+    this.inner = new AmpAcpAgent(fakeClient, options.transport ?? createAmpTransport(), options.agentOptions);
     this.app = agent()
       .onConnect((connection) => {
         this.connection = connection;

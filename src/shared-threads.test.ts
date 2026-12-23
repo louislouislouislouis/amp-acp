@@ -7,6 +7,7 @@ import type { AcpClient } from './acp-client.js';
 import type { AmpExecutionRequest, AmpStreamMessage, AmpTransport } from './amp-transport.js';
 import { AmpAcpAgent } from './server.js';
 import { executorForThread, findSharedThreads, sharedThreadsQuery, spaceConfigs, spaceIds, spacePostsAsText, type ThreadSearch } from './shared-threads.js';
+import { SpaceChatAuthorResolver, type MessageAuthorLookup } from './space-chat-authors.js';
 import type { ExportedThread } from './thread-history.js';
 
 const sharedId = 'T-11111111-1111-4111-8111-111111111111';
@@ -155,6 +156,7 @@ describe('sessions over shared threads', () => {
       replayRetry: { attempts: 1, delayMs: 0 },
       discoverPluginModes: () => [],
       discoverModels: () => [],
+      resolveMessageAuthor: async () => undefined,
       searchThreads: async (query) => (query.endsWith('author:me') ? [] : [
         { id: sharedId, title: 'Pilot Readiness', updatedAt: '2026-12-22T14:52:15.045Z' },
       ]),
@@ -298,7 +300,8 @@ describe('Space threads', () => {
 
   function createAgent(
     owned = new Set([mineId]),
-    resolveOutsideAuthor: (threadId: string, message: { protocolMessageID?: unknown }, isSpace: boolean) => Promise<string | undefined> = async () => undefined,
+    resolveOutsideAuthor?: (threadId: string, message: { protocolMessageID?: unknown }, isSpace: boolean) => Promise<string | undefined>,
+    resolveMessageAuthor: MessageAuthorLookup = async () => undefined,
   ) {
     const client = {
       sessionUpdate: async (notification: SessionNotification) => { updates.push(notification); },
@@ -325,7 +328,8 @@ describe('Space threads', () => {
         posts.push({ spaceId, text });
         return { messageId: 'M-0000000000000000000001' };
       },
-      resolveOutsideAuthor,
+      resolveMessageAuthor,
+      ...(resolveOutsideAuthor ? { resolveOutsideAuthor } : {}),
     });
   }
 
@@ -625,5 +629,214 @@ describe('Space threads', () => {
     await second.loadSession({ sessionId: mineId, cwd: '/work', mcpServers: [] });
     await expect(second.prompt({ sessionId: mineId, prompt: [{ type: 'text', text: 'Go' }] })).rejects.toThrow('Refusing to write');
     expect(executions).toEqual([]);
+  });
+
+  it('prefixes colleagues on session/load replay of a Space, leaves self and failed lookups unprefixed, and keeps multi-block intact', async () => {
+    threads[spaceId] = {
+      title: 'voize OS France',
+      executorType: 'virtual',
+      messages: [
+        { role: 'user', protocolMessageID: 'M-setup', content: [{ type: 'text', text: 'The user just created this Space.', hidden: true }] },
+        {
+          role: 'user',
+          protocolMessageID: 'M-rob',
+          content: [{ type: 'text', text: 'Can we check the rollout?' }, { type: 'text', text: '<post id="M-rob" />', hidden: true }],
+        },
+        {
+          role: 'user',
+          protocolMessageID: 'M-louis',
+          content: [{ type: 'text', text: 'On it right now' }, { type: 'text', text: '<post id="M-louis" />', hidden: true }],
+        },
+        {
+          role: 'user',
+          protocolMessageID: 'M-multi',
+          content: [
+            { type: 'text', text: 'Part 1' },
+            { type: 'text', text: 'Part 2' },
+            { type: 'text', text: '<post id="M-multi" />', hidden: true },
+          ],
+        },
+        {
+          role: 'user',
+          protocolMessageID: 'M-err',
+          content: [{ type: 'text', text: 'Fallback message' }, { type: 'text', text: '<post id="M-err" />', hidden: true }],
+        },
+        {
+          role: 'assistant',
+          protocolMessageID: 'M-bot',
+          content: [{ type: 'tool_use', id: 'post-1', name: 'post', input: { text: 'Summary posted.' } }],
+        },
+        {
+          role: 'user',
+          protocolMessageID: 'M-res',
+          content: [{ type: 'tool_result', toolUseID: 'post-1', run: { status: 'done' } }],
+        },
+      ],
+    };
+
+    const calls: { threadId: string; id: unknown; isSpace: boolean }[] = [];
+    const agent = createAgent(new Set([mineId]), undefined, async (threadId, message, isSpace) => {
+      calls.push({ threadId, id: message.protocolMessageID, isSpace });
+      if (message.protocolMessageID === 'M-rob' || message.protocolMessageID === 'M-multi') {
+        return { name: 'Robert Ziegler', isSelf: false };
+      }
+      if (message.protocolMessageID === 'M-louis') {
+        return { name: 'Louis Lombard', isSelf: true };
+      }
+      if (message.protocolMessageID === 'M-err') {
+        throw new Error('network error');
+      }
+      return undefined;
+    });
+
+    await agent.loadSession({ sessionId: spaceId, cwd: '/work', mcpServers: [] });
+
+    // Hidden setup and tool_result messages are not looked up.
+    expect(calls).toEqual([
+      { threadId: spaceId, id: 'M-rob', isSpace: true },
+      { threadId: spaceId, id: 'M-louis', isSpace: true },
+      { threadId: spaceId, id: 'M-multi', isSpace: true },
+      { threadId: spaceId, id: 'M-err', isSpace: true },
+    ]);
+
+    const chunks = updates.flatMap(({ update }) =>
+      (update.sessionUpdate === 'user_message_chunk' || update.sessionUpdate === 'agent_message_chunk')
+      && update.content.type === 'text'
+        ? [`${update.sessionUpdate}:${update.content.text}`]
+        : []);
+    expect(chunks).toEqual([
+      'user_message_chunk:**Robert Ziegler**\n\nCan we check the rollout?',
+      'user_message_chunk:On it right now',
+      'user_message_chunk:**Robert Ziegler**\n\nPart 1\n\n',
+      'user_message_chunk:Part 2',
+      'user_message_chunk:Fallback message',
+      'agent_message_chunk:Summary posted.',
+    ]);
+  });
+
+  it('prefixes colleagues on session/load replay of a non-Space shared thread with isSpace=false', async () => {
+    threads[theirsId] = {
+      title: 'NETFactu usage',
+      executorType: 'sandbox',
+      messages: [
+        { role: 'user', protocolMessageID: 'M-1', content: [{ type: 'text', text: 'Count the invoices' }] },
+        { role: 'assistant', protocolMessageID: 'M-2', content: [{ type: 'text', text: 'There are 12.' }] },
+        { role: 'user', protocolMessageID: 'M-3', content: [{ type: 'text', text: 'Thanks!' }] },
+      ],
+    };
+
+    const calls: { threadId: string; id: unknown; isSpace: boolean }[] = [];
+    const agent = createAgent(new Set([mineId]), undefined, async (threadId, message, isSpace) => {
+      calls.push({ threadId, id: message.protocolMessageID, isSpace });
+      if (message.protocolMessageID === 'M-1') return { name: 'Robert Ziegler', isSelf: false };
+      if (message.protocolMessageID === 'M-3') return { name: 'Louis Lombard', isSelf: true };
+      return undefined;
+    });
+
+    await agent.loadSession({ sessionId: theirsId, cwd: '/work', mcpServers: [] });
+
+    expect(calls).toEqual([
+      { threadId: theirsId, id: 'M-1', isSpace: false },
+      { threadId: theirsId, id: 'M-3', isSpace: false },
+    ]);
+    const chunks = updates.flatMap(({ update }) =>
+      (update.sessionUpdate === 'user_message_chunk' || update.sessionUpdate === 'agent_message_chunk')
+      && update.content.type === 'text'
+        ? [`${update.sessionUpdate}:${update.content.text}`]
+        : []);
+    expect(chunks).toEqual([
+      'user_message_chunk:**Robert Ziegler**\n\nCount the invoices',
+      'agent_message_chunk:There are 12.',
+      'user_message_chunk:Thanks!',
+    ]);
+  });
+
+  it('replays 50 Space messages via real SpaceChatAuthorResolver without N+1 calls and respects AMP_ACP_SPACE_CHAT_AUTHORS=0', async () => {
+    const louisId = 'user_01LOUIS';
+    const robertId = 'user_01ROBERT';
+    const rpcs: string[] = [];
+    const part = (v: object) => Buffer.from(JSON.stringify(v)).toString('base64url');
+    const token = `${part({ alg: 'none' })}.${part({ exp: Math.floor(Date.now() / 1000) + 300, sub: louisId })}.sig`;
+
+    const transcriptMessages = Array.from({ length: 50 }, (_, index) => ({
+      protocolMessageID: `M-${index}`,
+      role: 'user',
+      meta: { fromUserID: index % 2 === 0 ? robertId : louisId },
+    }));
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const body = (await req.json()) as { method: string };
+        rpcs.push(body.method);
+        if (body.method === 'getThreadInitialTranscriptPage') {
+          return Response.json({ ok: true, result: { messages: transcriptMessages } });
+        }
+        if (body.method === 'listWorkspaceMembers') {
+          return Response.json({
+            ok: true,
+            result: {
+              members: [
+                { userID: louisId, displayName: 'Louis Lombard', username: null },
+                { userID: robertId, displayName: 'Robert Ziegler', username: null },
+              ],
+            },
+          });
+        }
+        return Response.json({ ok: false }, { status: 404 });
+      },
+    });
+
+    const secretsFile = path.join(stateDir, 'secrets.json');
+    const baseUrl = `http://127.0.0.1:${server.port}`;
+    fs.writeFileSync(secretsFile, JSON.stringify({ [`apiKey@${baseUrl}/`]: token }));
+
+    threads[spaceId] = {
+      title: 'voize OS France',
+      executorType: 'virtual',
+      messages: Array.from({ length: 50 }, (_, index) => ({
+        role: 'user',
+        protocolMessageID: `M-${index}`,
+        content: [
+          { type: 'text', text: `Message ${index}` },
+          { type: 'text', text: `<post id="M-${index}" />`, hidden: true },
+        ],
+      })),
+    };
+
+    try {
+      const resolver = new SpaceChatAuthorResolver({ baseUrl, secretsFile, rivetToken: 'pk_test' });
+      const agent = createAgent(new Set([mineId]), undefined, (t, m, s) => resolver.resolveAuthor(t, m, s));
+      await agent.loadSession({ sessionId: spaceId, cwd: '/work', mcpServers: [] });
+
+      const userTexts = updates.flatMap(({ update }) =>
+        update.sessionUpdate === 'user_message_chunk' && update.content.type === 'text' ? [update.content.text] : []);
+      expect(userTexts).toHaveLength(50);
+      expect(userTexts[0]).toBe('**Robert Ziegler**\n\nMessage 0');
+      expect(userTexts[1]).toBe('Message 1');
+      expect(userTexts[48]).toBe('**Robert Ziegler**\n\nMessage 48');
+      expect(userTexts[49]).toBe('Message 49');
+      // At most 1 transcript fetch + 1 workspace members fetch for all 50 messages.
+      expect(rpcs.filter((m) => m === 'getThreadInitialTranscriptPage')).toHaveLength(1);
+      expect(rpcs.filter((m) => m === 'listWorkspaceMembers')).toHaveLength(1);
+
+      // Disabled via AMP_ACP_SPACE_CHAT_AUTHORS=0: zero RPCs, all texts unprefixed.
+      updates = [];
+      rpcs.length = 0;
+      const disabledResolver = new SpaceChatAuthorResolver({
+        baseUrl,
+        secretsFile,
+        rivetToken: 'pk_test',
+        env: { AMP_ACP_SPACE_CHAT_AUTHORS: '0' },
+      });
+      const disabledAgent = createAgent(new Set([mineId]), undefined, (t, m, s) => disabledResolver.resolveAuthor(t, m, s));
+      await disabledAgent.loadSession({ sessionId: spaceId, cwd: '/work', mcpServers: [] });
+      const disabledTexts = updates.flatMap(({ update }) =>
+        update.sessionUpdate === 'user_message_chunk' && update.content.type === 'text' ? [update.content.text] : []);
+      expect(disabledTexts[0]).toBe('Message 0');
+      expect(disabledTexts[1]).toBe('Message 1');
+      expect(rpcs).toEqual([]);
+    } finally {
+      server.stop(true);
+    }
   });
 });
