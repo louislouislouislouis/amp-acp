@@ -152,6 +152,11 @@ A child spawned by T3's `delegate_task` runs on **Louis's Mac** (or his linked `
 - **Concurrency:** T3 has no hard global subagent slot cap in `OrchestratorMcpService` (only `maxBatchThreads: 20` for `create_threads`, `OrchestratorMcpService.ts:2922`) — local Mac RAM/CPU is the real bottleneck (running multiple `voize-core` Gradle builds locally OOMs/thrashes a Mac). Orbs scale horizontally per thread, bounded by Amp plan limits and budget.
 - **Secrets:** T3's `request_secret` and stored MCP env secrets stay on the Mac. Orbs use Amp Secrets (`amp secrets`) and OIDC `${amp:id-token}` / Workload Identity. In multiplayer threads, all workspace contributors can access the orb's secrets (`https://ampcode.com/docs/collaborate/multiplayer`).
 
+### 3.7 Collaborative Space UX (Author Attribution & Bubble Alignment)
+- **Observed problem:** In an Amp Space opened inside T3 Code, human messages sent from Amp (`ampcode.com` / desktop) appear left-aligned as a quoted agent message under `Sent to Amp outside this app`, hiding **who** wrote them (whereas `ampcode.com` aligns all humans on the right and the agent on the left).
+- **Short term (`amp-acp`, work in progress):** Display the real author name (e.g., `Louis (depuis Amp)`, `Robert`) instead of `Sent to Amp outside this app`, using `author.userId` exposed by the Rivet `space_chat` WebSocket (+ reactions if exposed).
+- **Medium term (upstream T3 Code):** Propose rendering out-of-turn ACP v2 `user_message_chunk` notifications as right-aligned human bubbles with an author badge, restoring the clear "humans on the right / agent on the left" split.
+
 ---
 
 ## 4. Design Options
