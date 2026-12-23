@@ -190,12 +190,21 @@ function readableSpaceText(text: string): string {
 
 /**
  * Space agents talk through the `post` tool, and user messages carry `<post>` markers.
- * Replay posts as plain agent text and drop the markers.
+ * Replay posts as plain agent text and drop the markers. In a Space chat, the agent's
+ * other text and its status updates are not part of the chat on the web, so `chat` drops them.
  */
-export function spacePostsAsText(messages: ExportedThreadMessage[], posts = new Set<unknown>()): ExportedThreadMessage[] {
+export function spacePostsAsText(
+  messages: ExportedThreadMessage[],
+  { posts = new Set<unknown>(), chat = false }: { posts?: Set<unknown>; chat?: boolean } = {},
+): ExportedThreadMessage[] {
   return messages.map((message) => {
     if (!Array.isArray(message.content)) return message;
     const content = (message.content as ExportedBlock[]).flatMap((block) => {
+      if (chat && message.role === 'assistant' && block?.type === 'text') return [];
+      if (chat && block?.type === 'tool_use' && block.name === 'set_thread_status') {
+        posts.add(block.id);
+        return [];
+      }
       if (block?.type === 'tool_use' && block.name === 'post' && typeof block.input?.text === 'string') {
         posts.add(block.id);
         return [{ type: 'text', text: block.input.text }];
@@ -219,7 +228,7 @@ export function spacePostsAsText(messages: ExportedThreadMessage[], posts = new 
 }
 
 /** `spacePostsAsText` for messages that arrive one at a time: remembers posts across calls. */
-export function spaceChatView(): (messages: ExportedThreadMessage[]) => ExportedThreadMessage[] {
+export function spaceChatView(chat = false): (messages: ExportedThreadMessage[]) => ExportedThreadMessage[] {
   const posts = new Set<unknown>();
-  return (messages) => spacePostsAsText(messages, posts);
+  return (messages) => spacePostsAsText(messages, { posts, chat });
 }

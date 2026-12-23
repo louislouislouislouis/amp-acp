@@ -198,14 +198,14 @@ describe('stream follower', () => {
     ]);
   });
 
-  test('skips a message the client posted and shows Space posts as text', async () => {
+  test('skips a message the client posted and shows only Space posts', async () => {
     const events = source([
       message('M-mine', 'user', 'Hello team', 5_000),
-      { type: 'message', cursor: 2, message: { messageID: 'M-a1', role: 'assistant', createdAt: at(5_100), content: [{ type: 'tool_use', id: 'post-1', name: 'post', input: { text: 'Hi Louis.' } }] } } as ThreadEvent,
+      { type: 'message', cursor: 2, message: { messageID: 'M-a1', role: 'assistant', createdAt: at(5_100), content: [{ type: 'tool_use', id: 'post-1', name: 'post', input: { text: 'Hi Louis.' } }, { type: 'text', text: 'Replied to Louis.' }] } } as ThreadEvent,
       { type: 'message', cursor: 3, message: { messageID: 'M-r1', role: 'user', createdAt: at(5_200), content: [{ type: 'tool_result', toolUseID: 'post-1', run: { status: 'done' } }] } } as ThreadEvent,
     ]);
     const { log, value } = sink();
-    const follower = new StreamFollower('T-1', events, { ...value, view: spaceChatView() }, () => {});
+    const follower = new StreamFollower('T-1', events, { ...value, view: spaceChatView(true) }, () => {});
     follower.skip('M-mine');
     void follower.run();
     await settle();

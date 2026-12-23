@@ -72,6 +72,22 @@ describe('shared thread helpers', () => {
       { type: 'tool_result', toolUseID: 'TU-status', run: { status: 'done', result: 'Status published.' } },
     ]);
   });
+
+  it('keeps only the posts of a Space chat agent', () => {
+    const messages = [{ role: 'assistant', content: [
+      { type: 'text', text: 'Posted the draft.' },
+      { type: 'tool_use', id: 'TU-post', name: 'post', input: { text: 'Here is the email.' } },
+      { type: 'tool_use', id: 'TU-status', name: 'set_thread_status', input: { status: 'Done' } },
+    ] }, { role: 'user', content: [{ type: 'tool_result', toolUseID: 'TU-status', run: { status: 'done' } }] }];
+    const [assistant, results] = spacePostsAsText(messages, { chat: true });
+    expect(assistant!.content).toEqual([{ type: 'text', text: 'Here is the email.' }]);
+    expect(results!.content).toEqual([]);
+    expect(spacePostsAsText(messages)[0]!.content).toEqual([
+      { type: 'text', text: 'Posted the draft.' },
+      { type: 'text', text: 'Here is the email.' },
+      { type: 'tool_use', id: 'TU-status', name: 'set_thread_status', input: { status: 'Done' } },
+    ]);
+  });
 });
 
 describe('sessions over shared threads', () => {
@@ -410,6 +426,7 @@ describe('Space threads', () => {
       { role: 'user', protocolMessageID: 'M-0000000000000000000001', content: [{ type: 'text', text: 'Hello team' }, { type: 'text', text: '<post id="M-0000000000000000000001" />', hidden: true }] },
       { role: 'assistant', content: [{ type: 'tool_use', id: 'post-1', name: 'post', input: { text: 'Hi Louis.' } }] },
       { role: 'user', content: [{ type: 'tool_result', toolUseID: 'post-1', run: { status: 'done' } }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'Replied to Louis. Started no thread.' }] },
     );
     await agent.prompt({ sessionId: spaceId, prompt: [{ type: 'text', text: '/sync' }] });
     expect(texts()).toEqual(['**New in Amp since you last looked**\n\n', 'Hi Louis.']);

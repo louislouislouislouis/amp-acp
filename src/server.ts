@@ -741,7 +741,9 @@ export class AmpAcpAgent {
           if (thread.updatedAt) session.updatedAt = thread.updatedAt;
           // A reopen replays history the client does not show again, so only a first load counts it as seen.
           session.seen[threadId] ??= settledLength(thread.messages);
-          const messages = threadId === params.sessionId && shared ? spacePostsAsText(thread.messages) : thread.messages;
+          const messages = threadId === params.sessionId && shared
+            ? spacePostsAsText(thread.messages, { chat: spaceIds().includes(threadId) })
+            : thread.messages;
           for (const notification of historyToNotifications(messages, params.sessionId, state)) {
             await this.client.sessionUpdate(notification);
           }
@@ -1259,7 +1261,7 @@ export class AmpAcpAgent {
         const fresh = thread.messages.slice(seen, settled)
           .filter((message) => !(message.role === 'user' && posted.has(String(message.protocolMessageID))));
         if (fresh.length === 0) continue;
-        const messages = threadId === sessionId && shared ? spacePostsAsText(fresh) : fresh;
+        const messages = threadId === sessionId && shared ? spacePostsAsText(fresh, { chat: spaceIds().includes(threadId) }) : fresh;
         if (shown === 0) await this.sendAgentText(sessionId, '**New in Amp since you last looked**\n\n');
         for (const notification of historyToNotifications(messages, sessionId, createAcpConversionState())) {
           await this.client.sessionUpdate({ ...notification, update: quoteOutsideMessage(notification.update) });
