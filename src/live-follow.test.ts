@@ -123,6 +123,40 @@ describe('ThreadFollower', () => {
     await t.follower.tick(undefined);
     expect(t.reads()).toBe(0);
   });
+
+  test('shows resolved author names on polled outside messages and fails open on errors', async () => {
+    let clock = 1_000;
+    let snapshot: ThreadSnapshot = { messages: old, agentState: 'idle' };
+    const log: string[] = [];
+    const follower = new ThreadFollower('T-space', {
+      probe: async () => new Map(),
+      read: async () => snapshot,
+    }, {
+      update: async (u) => {
+        const c = (u as { content?: { text?: string } }).content;
+        log.push(`${u.sessionUpdate}:${c?.text ?? ''}`);
+      },
+      state: async (s) => { log.push(`state:${s}`); },
+      author: async (msg) => {
+        if (msg.protocolMessageID === 'm4') throw new Error('boom');
+        return msg.protocolMessageID === 'm3' ? 'Erik Ziegler' : undefined;
+      },
+    }, () => clock);
+
+    await follower.tick('a');
+    snapshot = {
+      messages: [...old, text('m3', 'user', 'From Amp', 2_000), text('m4', 'user', 'Errored lookup', 2_100)],
+      agentState: 'idle',
+    };
+    await follower.tick('b');
+
+    expect(log).toEqual([
+      'state:running',
+      'agent_message_chunk:> **Erik Ziegler**\n>\n> From Amp\n\n',
+      'agent_message_chunk:> **Sent to Amp outside this app**\n>\n> Errored lookup\n\n',
+      'state:idle',
+    ]);
+  });
 });
 
 test('classifies agent states', () => {
@@ -138,6 +172,26 @@ test('shortens a very long outside message', () => {
   const { text: shown } = (update as { content: { text: string } }).content;
   expect(shown.length).toBeLessThan(1_600);
   expect(shown).toContain('…');
+});
+
+test('uses a resolved author heading when provided, and falls back to the generic label', () => {
+  const named = quoteOutsideMessage(
+    { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Hello' } },
+    'Robert Ziegler',
+  );
+  expect((named as { content: { text: string } }).content.text).toBe('> **Robert Ziegler**\n>\n> Hello\n\n');
+
+  const self = quoteOutsideMessage(
+    { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Hi from web' } },
+    'Louis Lombard (via Amp)',
+  );
+  expect((self as { content: { text: string } }).content.text).toBe('> **Louis Lombard (via Amp)**\n>\n> Hi from web\n\n');
+
+  const fallback = quoteOutsideMessage(
+    { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Hi' } },
+    '   ',
+  );
+  expect((fallback as { content: { text: string } }).content.text).toBe('> **Sent to Amp outside this app**\n>\n> Hi\n\n');
 });
 
 describe('stream follower', () => {
@@ -284,5 +338,51 @@ describe('stream follower', () => {
     live.follow('S-1', 'T-local', sink().value);
     await settle();
     expect(followed).toEqual(['S-1:T-local']);
+  });
+
+  test('shows resolved author names on Space chat SSE posts and skips author lookup for hidden reports', async () => {
+    const lookedUp: string[] = [];
+    const events = source([
+      { type: 'agent_state', state: 'working' },
+      { type: 'message', cursor: 2, message: { messageID: 'M-report', role: 'user', createdAt: at(5_000), content: [
+        { type: 'text', text: 'Worker report from https://ampcode.com/threads/T-1: done.' },
+        { type: 'text', text: 'Sent by thread `T-1`', hidden: true },
+      ] } } as ThreadEvent,
+      { type: 'message', cursor: 3, message: { messageID: 'M-rob', role: 'user', createdAt: at(5_100), content: [
+        { type: 'text', text: 'Can we ship today?' },
+        { type: 'text', text: '<post id="M-rob" />', hidden: true },
+      ] } } as ThreadEvent,
+      { type: 'message', cursor: 4, message: { messageID: 'M-fail', role: 'user', createdAt: at(5_200), content: [
+        { type: 'text', text: 'Fallback test' },
+        { type: 'text', text: '<post id="M-fail" />', hidden: true },
+      ] } } as ThreadEvent,
+      { type: 'message', cursor: 5, message: { messageID: 'M-bot', role: 'assistant', createdAt: at(5_300), content: [
+        { type: 'tool_use', id: 'p-1', name: 'post', input: { text: 'Sure!' } },
+      ] } } as ThreadEvent,
+      { type: 'agent_state', state: 'idle' },
+    ]);
+    const { log, value } = sink();
+    const follower = new StreamFollower('T-space', events, {
+      ...value,
+      view: spaceChatView(true),
+      author: async (msg) => {
+        const id = String((msg as { messageID?: string }).messageID ?? '');
+        lookedUp.push(id);
+        if (id === 'M-fail') throw new Error('network down');
+        return id === 'M-rob' ? 'Robert Ziegler' : undefined;
+      },
+    }, () => {});
+    void follower.run();
+    await settle();
+    follower.stop();
+
+    expect(lookedUp).toEqual(['M-rob', 'M-fail']);
+    expect(log).toEqual([
+      'state:running',
+      'agent_message_chunk:> **Robert Ziegler**\n>\n> Can we ship today?\n\n',
+      'agent_message_chunk:> **Sent to Amp outside this app**\n>\n> Fallback test\n\n',
+      'agent_message_chunk:Sure!',
+      'state:idle',
+    ]);
   });
 });

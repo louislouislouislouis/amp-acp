@@ -90,6 +90,7 @@ import {
 import { findT3McpServer, groupT3Thread, type GroupT3Thread, type T3McpServer } from './t3-groups.js';
 import { quoteOutsideMessage } from './live-follow.js';
 import { postSpaceChatMessage, spaceChatWriteEnabled } from './space-chat.js';
+import { SpaceChatAuthorResolver, type OutsideAuthorLookup } from './space-chat-authors.js';
 import {
   containsClientInstructions,
   DEFAULT_PLUGIN_READY_TIMEOUT_SEC,
@@ -575,6 +576,8 @@ interface AmpAcpAgentOptions {
   groupT3Thread?: GroupT3Thread;
   /** Posts to a Space chat (`AMP_ACP_SPACE_CHAT_WRITE=1`); tests pass a stub. */
   postSpaceChat?: (spaceId: string, text: string) => Promise<{ messageId: string }>;
+  /** Resolves the author heading for outside messages; tests pass a stub. */
+  resolveOutsideAuthor?: OutsideAuthorLookup;
   /** Override system plugin directory used for hidden client instructions; mainly for tests. */
   hiddenInstructionsPluginDir?: string;
 }
@@ -603,6 +606,7 @@ export class AmpAcpAgent {
   private spaceOfThread = new Map<string, string>();
   private groupThread: GroupT3Thread;
   private postSpaceChat: (spaceId: string, text: string) => Promise<{ messageId: string }>;
+  private outsideAuthor: OutsideAuthorLookup;
   /** Space chat messages this agent posted, per session, so catch-up and live follow skip them. */
   private posted = new Map<string, Set<string>>();
   private hiddenInstructionsPluginDir?: string;
@@ -630,6 +634,11 @@ export class AmpAcpAgent {
       // Any Amp CLI call refreshes the short-lived token the post reuses.
       refreshToken: async () => { await this.searchThreads(`id:${spaceId}`, 1); },
     }));
+    const authorResolver = new SpaceChatAuthorResolver({
+      refreshToken: async () => { await this.searchThreads('author:me', 1); },
+    });
+    this.outsideAuthor = options.resolveOutsideAuthor ?? ((threadId, message, isSpace) =>
+      authorResolver.resolve(threadId, message, isSpace));
     this.hiddenInstructionsPluginDir = options.hiddenInstructionsPluginDir;
   }
 
@@ -1297,15 +1306,27 @@ export class AmpAcpAgent {
         // The client already shows what it posted.
         const fresh = thread.messages.slice(seen, settled)
           .filter((message) => !(message.role === 'user' && posted.has(String(message.protocolMessageID))));
-        const messages = threadId === sessionId && shared ? spacePostsAsText(fresh, { chat: spaceIds().includes(threadId) }) : fresh;
+        const isSpace = spaceIds().includes(threadId);
+        const messages = threadId === sessionId && shared ? spacePostsAsText(fresh, { chat: isSpace }) : fresh;
         // A Space chat hides most of what Amp stores, so count what is left to show.
-        const notifications = historyToNotifications(messages, sessionId, createAcpConversionState());
-        if (notifications.length === 0) continue;
-        if (shown === 0) await this.sendAgentText(sessionId, '**New in Amp since you last looked**\n\n');
-        for (const notification of notifications) {
-          await this.client.sessionUpdate({ ...notification, update: quoteOutsideMessage(notification.update) });
+        const state = createAcpConversionState();
+        const items: ReturnType<typeof historyToNotifications> = [];
+        for (const [index, message] of messages.entries()) {
+          const notifications = historyToNotifications([message], sessionId, state);
+          if (notifications.length === 0) continue;
+          const author = notifications.some((notification) => notification.update.sessionUpdate === 'user_message_chunk')
+            ? await this.resolveOutsideAuthor(threadId, fresh[index]!, isSpace)
+            : undefined;
+          for (const notification of notifications) {
+            items.push({ ...notification, update: quoteOutsideMessage(notification.update, author) });
+          }
         }
-        shown += notifications.length;
+        if (items.length === 0) continue;
+        if (shown === 0) await this.sendAgentText(sessionId, '**New in Amp since you last looked**\n\n');
+        for (const notification of items) {
+          await this.client.sessionUpdate(notification);
+        }
+        shown += items.length;
       } catch (e) {
         console.error(`[acp] failed to catch up on thread ${threadId}`, e);
       }
@@ -1340,6 +1361,19 @@ export class AmpAcpAgent {
   async markShown(sessionId: string, threadId: string): Promise<void> {
     const s = this.sessions.get(sessionId);
     if (s) await this.markSeen(s, sessionId, threadId);
+  }
+
+  /** Resolves the author heading for an outside human message, failing open to undefined. */
+  async resolveOutsideAuthor(
+    threadId: string,
+    message: Parameters<OutsideAuthorLookup>[1],
+    isSpace: boolean,
+  ): Promise<string | undefined> {
+    try {
+      return await this.outsideAuthor(threadId, message, isSpace);
+    } catch {
+      return undefined;
+    }
   }
 
   /** Threads other users share, opt-in with `AMP_ACP_SHARED_THREADS`. A failed search lists none. */
