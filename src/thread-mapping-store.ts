@@ -30,6 +30,10 @@ export interface AmpThreadMapping {
   space?: string;
   /** Messages already shown per Amp thread, for catching up on new ones. */
   seen?: Record<string, number>;
+  /** Whether the Amp thread is archived; hides the session from default listings. */
+  archived?: boolean;
+  /** The client set `title` before Amp created the thread; Amp still needs it. */
+  titlePending?: boolean;
 }
 
 export interface ThreadMappingStore {
@@ -81,6 +85,14 @@ function validateMapping(value: unknown, expectedSessionId: string): AmpThreadMa
     const seen = Object.entries(mapping.seen as Record<string, unknown>)
       .filter((entry): entry is [string, number] => isAmpThreadId(entry[0]) && Number.isInteger(entry[1]) && (entry[1] as number) >= 0);
     if (seen.length > 0) result.seen = Object.fromEntries(seen);
+  }
+  for (const field of ['archived', 'titlePending'] as const) {
+    const fieldValue = mapping[field];
+    if (fieldValue === undefined) continue;
+    if (typeof fieldValue !== 'boolean') {
+      throw new Error(`Invalid persisted mapping for ACP session ${expectedSessionId}`);
+    }
+    result[field] = fieldValue;
   }
   return result;
 }
