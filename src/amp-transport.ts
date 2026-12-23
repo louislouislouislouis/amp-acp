@@ -75,6 +75,8 @@ export interface AmpExecutionOptions {
   dangerouslyAllowAll?: boolean;
   mcpConfig?: AmpMcpConfig;
   continue?: boolean | string;
+  /** Seconds to wait for Amp plugins to load before running a local execute turn. */
+  pluginReadyTimeout?: number;
 }
 
 export interface AmpStreamMessage {
@@ -265,6 +267,9 @@ export function buildAmpCliArgs(options: AmpExecutionOptions): string[] {
   }
   if (options.dangerouslyAllowAll) args.push('--dangerously-allow-all');
   if (options.mcpConfig) args.push('--mcp-config', JSON.stringify(options.mcpConfig));
+  if (options.executor !== 'orb' && options.pluginReadyTimeout !== undefined) {
+    args.push('--plugin-ready-timeout', String(options.pluginReadyTimeout));
+  }
 
   return args;
 }

@@ -87,6 +87,7 @@ export function toAcpNotifications(
   const output: SessionNotification[] = [];
   if (!Array.isArray(content)) return output;
   for (const chunk of content) {
+    if (chunk && typeof chunk === 'object' && chunk.hidden === true) continue;
     let update: SessionNotification['update'] | null = null;
     switch (chunk.type) {
       case 'text':

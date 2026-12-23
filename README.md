@@ -125,6 +125,7 @@ Clients that advertise `clientCapabilities.auth.terminal: true` receive a standa
 - **Token usage** — each `session/prompt` answers with the turn's token usage (`PromptResponse.usage`: input, output, cache reads and writes), counted from the usage Amp reports for each model response
 - **Context usage and notices** — stream `usage_update` from the latest model call and map Amp stop reasons (`max_tokens`, `max_turn_requests`); report failed MCP servers and permission denials as ACP notices when the client supports them
 - **Live plan updates** — Amp todo tool calls become ACP `plan` updates with the complete todo list, so clients can render progress instead of a raw tool call. Identical consecutive plans are suppressed
+- **Hidden client instructions** — Separates T3 Code's harness wrapper (`<t3_code_*>`, `<runtime_info>`, `<pull_request_linking>`) from `<user_request>`: strips it in Orb sessions (where local T3 MCP tools are absent), and in local CLI sessions delivers it invisibly via Amp's `agent.start` (`display: false`) plugin hook when `amp-acp --install-hidden-instructions-plugin` has been run or `AMP_ACP_HIDDEN_INSTRUCTIONS=1` is set (set `AMP_ACP_HIDDEN_INSTRUCTIONS=0` to disable)
 
 ### Context usage and session notices
 

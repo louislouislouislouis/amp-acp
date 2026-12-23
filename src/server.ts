@@ -60,6 +60,16 @@ import {
 } from './turn-events.js';
 import { createAcpConversionState, toAcpNotifications, type AcpConversionState } from './to-acp.js';
 import { exportThreadDetails, exportThreadHistory, historyToNotifications, type ThreadHistoryExporter } from './thread-history.js';
+import {
+  DEFAULT_PLUGIN_READY_TIMEOUT_SEC,
+  HiddenInstructionsStore,
+  INSTRUCTIONS_ENV_VAR,
+  installHiddenInstructionsPlugin,
+  isHiddenInstructionsPluginInstalled,
+  splitClientInstructions,
+  splitPreparedPrompt,
+  type SplitPreparedPromptResult,
+} from './hidden-instructions.js';
 import path from 'node:path';
 import packageJson from '../package.json';
 
@@ -93,9 +103,10 @@ function decodeSessionCursor(cursor: string): number | null {
 
 /** Derive a stable title from the first user turn without calling a model. */
 function titleFromPrompt(prompt: PromptRequest['prompt']): string {
-  const text = prompt
+  const raw = prompt
     .flatMap((chunk) => chunk.type === 'text' ? [chunk.text] : [])
-    .join(' ')
+    .join(' ');
+  const text = splitClientInstructions(raw).userPrompt
     .replace(/\s+/g, ' ')
     .trim();
   return text ? text.slice(0, MAX_SESSION_TITLE_LENGTH).trim() : FALLBACK_SESSION_TITLE;
@@ -472,6 +483,8 @@ interface AmpAcpAgentOptions {
   discoverPluginModes?: (cwd: string) => PluginAgentMode[];
   /** Override model discovery; tests pass a stub to isolate from the Amp CLI. */
   discoverModels?: (cwd: string) => DiscoveredAmpModel[];
+  /** Override system plugin directory used for hidden client instructions; mainly for tests. */
+  hiddenInstructionsPluginDir?: string;
 }
 
 export class AmpAcpAgent {
@@ -487,6 +500,8 @@ export class AmpAcpAgent {
   private replayRetry: { attempts: number; delayMs: number };
   private discoverPluginModes: (cwd: string) => PluginAgentMode[];
   private discoverModels: (cwd: string) => DiscoveredAmpModel[];
+  private hiddenInstructionsPluginDir?: string;
+  private hiddenInstructionsStore = new HiddenInstructionsStore();
 
   constructor(
     client: AcpClient,
@@ -503,6 +518,7 @@ export class AmpAcpAgent {
     this.replayRetry = options.replayRetry ?? { attempts: 5, delayMs: 2000 };
     this.discoverPluginModes = options.discoverPluginModes ?? discoverPluginModesFromDir;
     this.discoverModels = options.discoverModels ?? discoverModelsFromCli;
+    this.hiddenInstructionsPluginDir = options.hiddenInstructionsPluginDir;
   }
 
   async initialize(request: InitializeRequest): Promise<InitializeResponseWithAgentInfo> {
@@ -934,6 +950,7 @@ export class AmpAcpAgent {
       this.sessions.delete(params.sessionId);
     }
     this.transport.closeSession?.(params.sessionId);
+    this.hiddenInstructionsStore.removeSession(params.sessionId);
     await this.threadStore.delete?.(params.sessionId);
     return {};
   }
@@ -945,6 +962,7 @@ export class AmpAcpAgent {
       this.sessions.delete(params.sessionId);
     }
     this.transport.closeSession?.(params.sessionId);
+    this.hiddenInstructionsStore.removeSession(params.sessionId);
     return {};
   }
 
@@ -1082,26 +1100,59 @@ export class AmpAcpAgent {
     return { outcome: 'queued' };
   }
 
+  private isLocalHiddenInstructionsEnabled(transport: AmpTransport): boolean {
+    if (transport.name !== 'cli') return false;
+    const setting = process.env.AMP_ACP_HIDDEN_INSTRUCTIONS?.trim();
+    if (setting === '0') return false;
+    if (setting === '1') {
+      try {
+        installHiddenInstructionsPlugin(this.hiddenInstructionsPluginDir);
+        return true;
+      } catch (e) {
+        console.error('[acp] failed to install hidden-instructions plugin', e);
+        return false;
+      }
+    }
+    return isHiddenInstructionsPluginInstalled(this.hiddenInstructionsPluginDir);
+  }
+
   private async executePrompt(
     params: PromptRequest,
     s: SessionState,
     turn: ActiveTurn,
   ): Promise<PromptResponse> {
-    const { textInput, content, hasImages } = preparePrompt(params.prompt);
+    const prepared = preparePrompt(params.prompt);
     if (!s.title) s.title = titleFromPrompt(params.prompt);
 
     const transport = s.executor === 'orb' ? this.orbTransport : this.transport;
+    const hiddenModeDisabled = process.env.AMP_ACP_HIDDEN_INSTRUCTIONS?.trim() === '0';
+    const useLocalHiddenPlugin = s.executor === 'local' && this.isLocalHiddenInstructionsEnabled(transport);
+    const split: SplitPreparedPromptResult = !hiddenModeDisabled && (s.executor === 'orb' || useLocalHiddenPlugin)
+      ? splitPreparedPrompt(prepared)
+      : prepared;
+    const textInput = split.textInput;
+    const content = split.content;
+    const hasImages = split.hasImages;
+
+    const env: Record<string, string> = { TERM: 'dumb' };
+    let pluginReadyTimeout: number | undefined;
+    if (useLocalHiddenPlugin) {
+      env[INSTRUCTIONS_ENV_VAR] = await this.hiddenInstructionsStore.write(params.sessionId, split.hiddenInstructions ?? '');
+      pluginReadyTimeout = DEFAULT_PLUGIN_READY_TIMEOUT_SEC;
+    }
+
     if (transport.name === 'cli') s.processStarted = true;
     // Effort needs a model, and explicit models always run through the CLI.
     const effort: AmpEffort | undefined = s.model && s.effort !== 'auto' ? s.effort : undefined;
     const options: AmpExecutionOptions = {
       cwd: s.cwd,
-      env: { TERM: 'dumb' },
+      env,
       ...(s.agentMode ? { agentMode: s.agentMode } : {}),
       ...(s.model ? { model: s.model } : {}),
       ...(effort ? { effort } : {}),
       thinking: process.env.AMP_ACP_DISABLE_THINKING !== '1',
       executor: s.executor,
+      ...(pluginReadyTimeout !== undefined ? { pluginReadyTimeout } : {}),
     };
 
     if (s.executor === 'orb') {
@@ -1224,6 +1275,7 @@ export class AmpAcpAgent {
 
   close(): void {
     this.transport.closeAll?.();
+    this.hiddenInstructionsStore.closeAll();
   }
 
   /**
