@@ -968,7 +968,9 @@ export class AmpAcpAgent {
   }
 
   async resumeSession(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
-    const session = await this.restoreSession(params);
+    const live = this.sessions.get(params.sessionId);
+    // Rebuilding a busy session would orphan its turn: cancel and close could no longer reach it.
+    const session = live && (live.active || live.queue.length > 0) ? live : await this.restoreSession(params);
     this.sessions.set(params.sessionId, session);
     await this.publishSessionInfo(params.sessionId, session);
     setImmediate(async () => {

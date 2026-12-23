@@ -396,11 +396,13 @@ The v2 adapter keeps the existing session, model, queue, and Amp transport behav
 - `session/prompt` returns `messageId` immediately and reports the background turn through `state_update` (`running` then `idle`).
 - Client config options are exposed as v2 `configId` fields.
 - v1 `plan` updates become v2 `plan_update`; v1 `tool_call` updates become v2 `tool_call_update`.
-- `session/resume`, `session/close`, `session/list`, `session/archive`, `session/unarchive`, `session/set_title`, and `session/set_config_option` forward to the existing implementation. Listing discovers adapter-persisted sessions, with working-directory filtering, titles, timestamps, and cursor pagination; it does not enumerate all Amp account threads.
+- `session/resume`, `session/close`, `session/delete`, `session/list`, `session/archive`, `session/unarchive`, `session/set_title`, and `session/set_config_option` forward to the existing implementation. `session/delete` is advertised through `capabilities.session.delete`.
+- `session/close`, `session/delete`, and `session/archive` cancel the session's turns and send their final updates, including the idle `cancelled` state, before they respond.
+- Every `session/resume` sends a `state_update` before the response: `running` if a turn is in progress, else `idle`. Resuming a busy session keeps it, so cancel and close still reach the turn. Listing discovers adapter-persisted sessions, with working-directory filtering, titles, timestamps, and cursor pagination; it does not enumerate all Amp account threads.
 
 ACP v2 has no `session/load`. A client imports or reopens a session with `session/resume` and `replayFrom: { "type": "start" }`: the bridge replays the thread's history, user messages included, then sends a `state_update` before it answers. Other `replayFrom` values are rejected.
 
-v1 remains the default and is unchanged for Zed, Lody, and other clients that negotiate ACP v1. The v2 adapter is a compatibility bridge, not yet a native v2 implementation: Amp's internal queue and cancellation still drive turns, and there is no v2-native steering or persisted plan identity. The v2 bridge does not register or advertise the v1 `amp-acp/thread-lifecycle` and `amp-acp/steering` extensions. Execution failures use its existing error-notice and idle-state path with stop reason `refusal`; `session/prompt` still returns a `messageId` immediately.
+v1 remains the default and is unchanged for Zed, Lody, and other clients that negotiate ACP v1. The v2 adapter is a compatibility bridge, not yet a native v2 implementation: Amp's internal queue and cancellation still drive turns, and there is no v2-native steering or persisted plan identity. The v2 bridge does not register or advertise the v1 `amp-acp/thread-lifecycle` and `amp-acp/steering` extensions. A failed turn ends with an idle `state_update` that has `stopReason: "error"` and an `error` object (`code`, `message`), with no separate error notice; `session/prompt` still returns a `messageId` immediately.
 
 #### Live threads
 
