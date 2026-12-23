@@ -173,6 +173,7 @@ interface ExportedBlock {
   text?: unknown;
   input?: { text?: unknown };
   toolUseID?: unknown;
+  hidden?: unknown;
 }
 
 const POST_MARKER = /<post id="[^"]*" \/>/g;
@@ -188,23 +189,53 @@ function readableSpaceText(text: string): string {
     .trim();
 }
 
+const isText = (block: ExportedBlock): block is ExportedBlock & { text: string } =>
+  block?.type === 'text' && typeof block.text === 'string';
+
+/** Joins a person's text blocks with a break, since clients join them without one. */
+function joinUserText(content: ExportedBlock[]): ExportedBlock[] {
+  const last = content.filter((block) => block?.type === 'text').at(-1);
+  return content.map((block) => (isText(block) && block !== last ? { ...block, text: `${block.text}\n\n` } : block));
+}
+
+/**
+ * What the web shows in a Space chat: posts by people, which Amp marks with a hidden
+ * `<post>` block, and the agent's `post` calls. Worker reports, setup messages, the
+ * agent's own notes and its other tools stay out.
+ */
+function spaceChatMessage(message: ExportedThreadMessage): ExportedThreadMessage {
+  const content = Array.isArray(message.content) ? (message.content as ExportedBlock[]) : [];
+  if (message.role === 'user') {
+    if (!content.some((block) => isText(block) && new RegExp(POST_MARKER.source).test(block.text))) return { ...message, content: [] };
+    return {
+      ...message,
+      content: joinUserText(content.flatMap((block) => {
+        if (!isText(block) || block.hidden === true) return [];
+        const text = readableSpaceText(block.text);
+        return text ? [{ ...block, text }] : [];
+      })),
+    };
+  }
+  return {
+    ...message,
+    content: content.flatMap((block) =>
+      block?.type === 'tool_use' && block.name === 'post' && typeof block.input?.text === 'string' ? [{ type: 'text', text: block.input.text }] : []),
+  };
+}
+
 /**
  * Space agents talk through the `post` tool, and user messages carry `<post>` markers.
- * Replay posts as plain agent text and drop the markers. In a Space chat, the agent's
- * other text and its status updates are not part of the chat on the web, so `chat` drops them.
+ * Replay posts as plain agent text and drop the markers. `chat` keeps only what the
+ * web shows in the Space chat.
  */
 export function spacePostsAsText(
   messages: ExportedThreadMessage[],
   { posts = new Set<unknown>(), chat = false }: { posts?: Set<unknown>; chat?: boolean } = {},
 ): ExportedThreadMessage[] {
+  if (chat) return messages.map(spaceChatMessage);
   return messages.map((message) => {
     if (!Array.isArray(message.content)) return message;
     const content = (message.content as ExportedBlock[]).flatMap((block) => {
-      if (chat && message.role === 'assistant' && block?.type === 'text') return [];
-      if (chat && block?.type === 'tool_use' && block.name === 'set_thread_status') {
-        posts.add(block.id);
-        return [];
-      }
       if (block?.type === 'tool_use' && block.name === 'post' && typeof block.input?.text === 'string') {
         posts.add(block.id);
         return [{ type: 'text', text: block.input.text }];
@@ -216,14 +247,7 @@ export function spacePostsAsText(
       }
       return [block];
     });
-    // Clients join text blocks without a break.
-    const texts = content.filter((block) => block?.type === 'text');
-    const last = texts.at(-1);
-    return {
-      ...message,
-      content: message.role !== 'user' ? content : content.map((block) =>
-        block?.type === 'text' && block !== last && typeof block.text === 'string' ? { ...block, text: `${block.text}\n\n` } : block),
-    };
+    return { ...message, content: message.role === 'user' ? joinUserText(content) : content };
   });
 }
 
