@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { ThreadEventsError, type ThreadEvent } from './amp-events.js';
+import { spaceChatView } from './shared-threads.js';
 import { classifyAgentState, quoteOutsideMessage, StreamFollower, StreamLiveFollow, ThreadFollower, type Follow, type FollowSink, type ThreadSnapshot } from './live-follow.js';
 
 const at = (ms: number) => new Date(ms).toISOString();
@@ -195,6 +196,21 @@ describe('stream follower', () => {
       'agent_message_chunk:Checked.',
       'state:idle',
     ]);
+  });
+
+  test('skips a message the client posted and shows Space posts as text', async () => {
+    const events = source([
+      message('M-mine', 'user', 'Hello team', 5_000),
+      { type: 'message', cursor: 2, message: { messageID: 'M-a1', role: 'assistant', createdAt: at(5_100), content: [{ type: 'tool_use', id: 'post-1', name: 'post', input: { text: 'Hi Louis.' } }] } } as ThreadEvent,
+      { type: 'message', cursor: 3, message: { messageID: 'M-r1', role: 'user', createdAt: at(5_200), content: [{ type: 'tool_result', toolUseID: 'post-1', run: { status: 'done' } }] } } as ThreadEvent,
+    ]);
+    const { log, value } = sink();
+    const follower = new StreamFollower('T-1', events, { ...value, view: spaceChatView() }, () => {});
+    follower.skip('M-mine');
+    void follower.run();
+    await settle();
+    follower.stop();
+    expect(log).toEqual(['state:running', 'agent_message_chunk:Hi Louis.']);
   });
 
   test('stays quiet during the client\'s own turn and skips what it streamed', async () => {

@@ -91,8 +91,8 @@ export async function findSpaceThreads(search: ThreadSearch, spaceId: string, li
 }
 
 /** Rows of one Space share a title prefix, so they sit together in a client's list. */
-export function spaceThreadTitle(row: SpaceThread): string {
-  if (row.kind === 'space') return `${row.spaceTitle} · Space (read-only)`;
+export function spaceThreadTitle(row: SpaceThread, chatWritable = false): string {
+  if (row.kind === 'space') return `${row.spaceTitle} · Space${chatWritable ? '' : ' (read-only)'}`;
   const title = row.thread.title?.trim() || row.thread.id;
   return `${row.spaceTitle} › ${title}${row.owned ? '' : ' (read-only)'}`;
 }
@@ -192,8 +192,7 @@ function readableSpaceText(text: string): string {
  * Space agents talk through the `post` tool, and user messages carry `<post>` markers.
  * Replay posts as plain agent text and drop the markers.
  */
-export function spacePostsAsText(messages: ExportedThreadMessage[]): ExportedThreadMessage[] {
-  const posts = new Set<unknown>();
+export function spacePostsAsText(messages: ExportedThreadMessage[], posts = new Set<unknown>()): ExportedThreadMessage[] {
   return messages.map((message) => {
     if (!Array.isArray(message.content)) return message;
     const content = (message.content as ExportedBlock[]).flatMap((block) => {
@@ -217,4 +216,10 @@ export function spacePostsAsText(messages: ExportedThreadMessage[]): ExportedThr
         block?.type === 'text' && block !== last && typeof block.text === 'string' ? { ...block, text: `${block.text}\n\n` } : block),
     };
   });
+}
+
+/** `spacePostsAsText` for messages that arrive one at a time: remembers posts across calls. */
+export function spaceChatView(): (messages: ExportedThreadMessage[]) => ExportedThreadMessage[] {
+  const posts = new Set<unknown>();
+  return (messages) => spacePostsAsText(messages, posts);
 }

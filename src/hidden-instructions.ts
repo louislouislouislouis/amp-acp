@@ -39,6 +39,11 @@ export default function (amp: {
 }
 `;
 
+/** True when text still carries T3 Code's wrapper; it must never reach a shared Space. */
+export function containsClientInstructions(text: string): boolean {
+  return T3_HARNESS_TAG.test(text) || /<\/?user_request>/.test(text);
+}
+
 export interface SplitPromptResult {
   userPrompt: string;
   hiddenInstructions?: string;

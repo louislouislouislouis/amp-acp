@@ -211,6 +211,8 @@ describe('Space threads', () => {
   let stateDir: string;
   const originalStateDir = process.env.AMP_ACP_STATE_DIR;
   const originalSpaces = process.env.AMP_ACP_SPACES;
+  const originalChatWrite = process.env.AMP_ACP_SPACE_CHAT_WRITE;
+  let posts: { spaceId: string; text: string }[];
   let executions: { via: 'cli' | 'orb'; request: AmpExecutionRequest }[];
   let exported: string[];
   let updates: SessionNotification[];
@@ -225,6 +227,8 @@ describe('Space threads', () => {
     exported = [];
     updates = [];
     groups = [];
+    posts = [];
+    delete process.env.AMP_ACP_SPACE_CHAT_WRITE;
     const message = (role: string, text: string) => ({ role, content: [{ type: 'text', text }] });
     threads = {
       [spaceId]: { title: 'voize OS France', executorType: 'virtual', messages: [message('user', 'Hi team')] },
@@ -238,6 +242,8 @@ describe('Space threads', () => {
     process.env.AMP_ACP_STATE_DIR = originalStateDir;
     if (originalSpaces === undefined) delete process.env.AMP_ACP_SPACES;
     else process.env.AMP_ACP_SPACES = originalSpaces;
+    if (originalChatWrite === undefined) delete process.env.AMP_ACP_SPACE_CHAT_WRITE;
+    else process.env.AMP_ACP_SPACE_CHAT_WRITE = originalChatWrite;
     fs.rmSync(stateDir, { recursive: true, force: true });
   });
 
@@ -275,6 +281,10 @@ describe('Space threads', () => {
         return id && owned.has(id) ? [{ id }] : [];
       },
       groupT3Thread: async (server, group) => { groups.push({ command: server.command, id: group.id, name: group.name }); },
+      postSpaceChat: async (spaceId, text) => {
+        posts.push({ spaceId, text });
+        return { messageId: 'M-0000000000000000000001' };
+      },
     });
   }
 
@@ -378,6 +388,46 @@ describe('Space threads', () => {
     expect(response.stopReason).toBe('end_turn');
     expect(executions).toEqual([]);
     expect(texts().join('')).toContain('/sync');
+  });
+
+  it('posts only what the user typed in the Space chat when chat writes are on', async () => {
+    process.env.AMP_ACP_SPACE_CHAT_WRITE = '1';
+    const agent = createAgent();
+    await agent.loadSession({ sessionId: spaceId, cwd: '/work', mcpServers: [] });
+    updates = [];
+    const response = await agent.prompt({
+      sessionId: spaceId,
+      prompt: [{ type: 'text', text: '<t3_code_instructions>Use t3 tools.</t3_code_instructions>\n<user_request>\nHello team\n</user_request>\n<runtime_info>T3</runtime_info>' }],
+    });
+
+    expect(response.stopReason).toBe('end_turn');
+    expect(posts).toEqual([{ spaceId, text: 'Hello team' }]);
+    expect(executions).toEqual([]);
+    expect(texts()).toEqual([]);
+
+    // Amp stores the post and the Space agent answers through its post tool.
+    threads[spaceId]!.messages.push(
+      { role: 'user', protocolMessageID: 'M-0000000000000000000001', content: [{ type: 'text', text: 'Hello team' }, { type: 'text', text: '<post id="M-0000000000000000000001" />', hidden: true }] },
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'post-1', name: 'post', input: { text: 'Hi Louis.' } }] },
+      { role: 'user', content: [{ type: 'tool_result', toolUseID: 'post-1', run: { status: 'done' } }] },
+    );
+    await agent.prompt({ sessionId: spaceId, prompt: [{ type: 'text', text: '/sync' }] });
+    expect(texts()).toEqual(['**New in Amp since you last looked**\n\n', 'Hi Louis.']);
+    expect(posts).toHaveLength(1);
+  });
+
+  it('does not post commands or images in the Space chat', async () => {
+    process.env.AMP_ACP_SPACE_CHAT_WRITE = '1';
+    const agent = createAgent();
+    await agent.loadSession({ sessionId: spaceId, cwd: '/work', mcpServers: [] });
+    await agent.prompt({ sessionId: spaceId, prompt: [{ type: 'text', text: '<user_request>/handoff now</user_request>' }] });
+    await expect(agent.prompt({
+      sessionId: spaceId,
+      prompt: [{ type: 'text', text: 'Look' }, { type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgo=' }],
+    })).rejects.toThrow('Only text');
+
+    expect(posts).toEqual([]);
+    expect(texts().join('')).toContain('commands do not work in a Space chat');
   });
 
   it('shows new messages on /sync, once, without an Amp turn', async () => {

@@ -26,6 +26,7 @@ import { ampEventsApiFromEnv } from './amp-api.js';
 import { isAmpThreadId } from './amp-transport.js';
 import { LiveFollow, StreamLiveFollow, type Follow } from './live-follow.js';
 import { AmpAcpAgent, preparePrompt } from './server.js';
+import { spaceChatView } from './shared-threads.js';
 
 const PACKAGE_VERSION: string = packageJson.version;
 const PLAN_ID = 'amp-plan';
@@ -231,6 +232,8 @@ export class AcpV2Adapter {
     const threadId = this.inner.sessions.get(sessionId)?.threadId ?? (isAmpThreadId(sessionId) ? sessionId : undefined);
     if (!this.live || !threadId) return;
     this.live.follow(sessionId, threadId, {
+      // As in catch-up: a shared thread followed under its own ID may be a Space chat.
+      ...(threadId === sessionId ? { view: spaceChatView() } : {}),
       update: (update) => this.sendUpdate(sessionId, toAcpV2Update(update as SessionUpdate)),
       state: async (state) => {
         await this.sendUpdate(sessionId, {
@@ -334,7 +337,9 @@ export class AcpV2Adapter {
     if (next <= 0) {
       this.inflightBySession.delete(sessionId);
       this.startFollowing(sessionId);
-      this.live?.get(sessionId)?.endOwnTurn();
+      const follower = this.live?.get(sessionId);
+      for (const id of this.inner.postedMessageIds(sessionId)) follower?.skip(id);
+      follower?.endOwnTurn();
     } else {
       this.inflightBySession.set(sessionId, next);
     }
