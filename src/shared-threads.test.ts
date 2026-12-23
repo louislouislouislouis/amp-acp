@@ -398,7 +398,7 @@ describe('Space threads', () => {
     await agent.prompt({ sessionId: session.sessionId, prompt: [{ type: 'text', text: 'Ship it' }] });
 
     expect(executions[0]!.via).toBe('cli');
-    expect(executions[0]!.request.options).toMatchObject({ executor: 'orb', space: spaceId, project: 'acme/web' });
+    expect(executions[0]!.request.options).toMatchObject({ executor: 'orb', space: spaceId, project: 'acme/web', title: 'Fix the bug' });
     expect(executions[0]!.request.prompt).toBe('Fix the bug');
     expect(executions[1]!.request.options).toMatchObject({ continue: newId, executor: 'orb' });
     expect(groups.map((group) => group.id)).toEqual(['amp-space-44444444-4444-4444-8444-444444444444']);

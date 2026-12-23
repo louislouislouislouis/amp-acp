@@ -240,6 +240,31 @@ process.exit(3);
     ]);
   });
 
+  it('starts an orb thread in a Space with its project and title, and continues it without them', () => {
+    const space = { ...baseOptions, executor: 'orb' as const, project: 'acme/web', space: 'T-44444444-4444-4444-8444-444444444444', title: 'Fix the bug' };
+    expect(buildAmpCliArgs(space)).toEqual([
+      '--execute',
+      '--stream-json',
+      '--orb-execute',
+      '--project',
+      'acme/web',
+      '--space',
+      'T-44444444-4444-4444-8444-444444444444',
+      '--no-archive-after-execute',
+      '--title',
+      'Fix the bug',
+    ]);
+    expect(buildAmpCliArgs({ ...baseOptions, executor: 'orb', continue: 'T-55555555-5555-4555-8555-555555555555', title: 'Ignored' })).toEqual([
+      'threads',
+      'continue',
+      'T-55555555-5555-4555-8555-555555555555',
+      '--execute',
+      '--stream-json',
+      '--orb-execute',
+      '--no-archive-after-execute',
+    ]);
+  });
+
   it('passes a selected model through --model, not --mode or --features', () => {
     expect(buildAmpCliArgs({
       ...baseOptions,

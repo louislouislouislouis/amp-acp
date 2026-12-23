@@ -1162,11 +1162,14 @@ export class AmpAcpAgent {
   }
 
   private async explainSpaceChat(sessionId: string): Promise<PromptResponse> {
+    const startsHere = spaceIds(process.env.AMP_ACP_DEFAULT_SPACE ?? '')[0] === sessionId;
     await this.sendAgentText(sessionId, [
-      'Amp does not let its CLI post in the chat of a Space you do not own, so this message was not sent.',
+      'The Amp CLI cannot post in a Space chat, so this message was not sent.',
       '',
       '- **/sync** shows what is new in the Space.',
-      '- To start work in this Space, open a new thread with this provider and pick the Space in **Amp Space**.',
+      startsHere
+        ? '- To start work in this Space, open a new thread with this provider: it starts in the Space.'
+        : '- To start work in this Space, open a new thread with this provider and pick the Space in **Amp Space**.',
       `- To post in the chat itself, use the web: ${ampThreadUrl(sessionId)}`,
     ].join('\n'));
     return { stopReason: 'end_turn' };
@@ -1447,6 +1450,8 @@ export class AmpAcpAgent {
       const project = process.env.AMP_ACP_ORB_PROJECT?.trim();
       if (startsInSpace) {
         options.space = space;
+        // Amp would title it from the client's instructions, and the Space shows that title to everyone.
+        options.title = titleFromPrompt([{ type: 'text', text: userRequestText(params.prompt) }]);
         const spaceProject = spaceConfigs().find((config) => config.id === space)?.project;
         if (spaceProject) options.project = spaceProject;
       } else if (project && !ownSource && !s.space) {

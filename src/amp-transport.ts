@@ -74,6 +74,8 @@ export interface AmpExecutionOptions {
   project?: string;
   /** Amp Space a new orb thread joins (`--space`). */
   space?: string;
+  /** Title of a new thread (`--title`). */
+  title?: string;
   dangerouslyAllowAll?: boolean;
   mcpConfig?: AmpMcpConfig;
   continue?: boolean | string;
@@ -260,6 +262,7 @@ export function buildAmpCliArgs(options: AmpExecutionOptions): string[] {
     args.push('--stream-json-input');
   }
   args.push('--no-archive-after-execute');
+  if (options.title && !options.continue) args.push('--title', options.title);
   if (options.agentMode) args.push('--mode', options.agentMode);
   // Amp pins model and effort when it creates a thread and rejects both on `threads continue`.
   if (options.model && !options.continue) {
