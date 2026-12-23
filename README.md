@@ -195,8 +195,8 @@ The token needs the scopes `amp.api:threads:write`, `amp.api:threads.meta:read`,
 
 Differences from the CLI route:
 
-- Replies arrive per complete message, checked every 2 seconds, not per token.
-- Cancelling stops following the turn. The Orb keeps working, because the API has no call to stop it.
+- Replies arrive per complete message through the thread's event stream (`GET /api/v2/threads/{id}/events`), not per token. amp-acp reads the thread's event cursor before it posts, so it misses nothing, and reconnects from the last cursor when Amp closes the stream, about once a minute. A thread without an event stream is polled every 2 seconds instead.
+- Cancelling stops the turn in Amp too (`POST /api/v2/threads/{id}/interrupt`).
 - Image prompts are rejected with an error.
 - The project is the Amp project whose repository matches the `origin` remote; without a match the Orb starts without a project. `AMP_ACP_ORB_PROJECT` overrides this.
 - `session/load` history is also read through the API.
@@ -393,8 +393,9 @@ An Amp thread can start working without the ACP client: on a schedule, from a Gi
 AMP_ACP_PROTOCOL=v2 AMP_ACP_LIVE_FOLLOW=1 amp-acp
 ```
 
-- A session is followed once it has an Amp thread: after `session/resume`, or after its first turn.
-- Changes are detected with `amp threads list`, one call for all sessions, every 4 seconds (`AMP_ACP_FOLLOW_INTERVAL_MS`, minimum 2000). `amp threads export` runs for a thread only when it changed or is still running.
+- A session is followed once it has an Amp thread: after `session/resume`, or after its first turn. A session over a shared thread or a Space follows that thread until it continues in a thread of its own.
+- With `AMP_ACP_API_TOKEN_FILE`, orb threads and Spaces are followed through their event stream, so changes arrive as they happen. The token needs `amp.api:threads.contents:read`.
+- Without a token, or for a thread without an event stream (local threads), changes are detected with `amp threads list`, one call for all sessions, every 4 seconds (`AMP_ACP_FOLLOW_INTERVAL_MS`, minimum 2000). `amp threads export` runs for a thread only when it changed or is still running.
 - The turn is reported as `state_update` `running`, the new messages and tool calls, then `idle`, or `requires_action` when Amp waits for approval.
 - Messages sent from elsewhere arrive as a quoted agent message, because clients drop user messages they did not send.
 - `state_update` carries `background: [{ "type": "amp_thread_watch" }]` while a session is followed, so clients that close idle sessions can keep this one open.

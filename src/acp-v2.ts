@@ -20,7 +20,9 @@ import type {
 } from '@agentclientprotocol/sdk/unstable';
 import packageJson from '../package.json';
 import type { AcpClient } from './acp-client.js';
-import { LiveFollow } from './live-follow.js';
+import { ampApiFromEnv } from './amp-api.js';
+import { isAmpThreadId } from './amp-transport.js';
+import { LiveFollow, StreamLiveFollow, type Follow } from './live-follow.js';
 import { AmpAcpAgent, preparePrompt } from './server.js';
 
 const PACKAGE_VERSION: string = packageJson.version;
@@ -94,6 +96,13 @@ function messageIdFor(sessionId: string): string {
   return `M-${sessionId}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+/** Live follow is opt-in. With an API token it streams events; otherwise it polls the CLI. */
+function createLiveFollow(): Follow | undefined {
+  if (process.env.AMP_ACP_LIVE_FOLLOW !== '1') return undefined;
+  const api = ampApiFromEnv();
+  return api ? new StreamLiveFollow(api) : new LiveFollow();
+}
+
 /**
  * Experimental ACP v2 adapter. The session, model, prompt queue, cancellation,
  * and Amp transport behavior stay in the v1 `AmpAcpAgent`; this class translates
@@ -108,7 +117,7 @@ export class AcpV2Adapter {
   private connection?: AgentConnection;
   private readonly inner: AmpAcpAgent;
   private readonly inflightBySession = new Map<string, number>();
-  private readonly live = process.env.AMP_ACP_LIVE_FOLLOW === '1' ? new LiveFollow() : undefined;
+  private readonly live = createLiveFollow();
 
   constructor() {
     const fakeClient: AcpClient = {
@@ -201,7 +210,8 @@ export class AcpV2Adapter {
   }
 
   private startFollowing(sessionId: string): void {
-    const threadId = this.inner.sessions.get(sessionId)?.threadId;
+    // A session over a shared thread or a Space follows that thread until it continues in a thread of its own.
+    const threadId = this.inner.sessions.get(sessionId)?.threadId ?? (isAmpThreadId(sessionId) ? sessionId : undefined);
     if (!this.live || !threadId) return;
     this.live.follow(sessionId, threadId, {
       update: (update) => this.sendUpdate(sessionId, toAcpV2Update(update as SessionUpdate)),
@@ -215,7 +225,7 @@ export class AcpV2Adapter {
   }
 
   private background(sessionId: string): { background?: typeof WATCH_BACKGROUND } {
-    return this.live && this.inner.sessions.get(sessionId)?.threadId ? { background: WATCH_BACKGROUND } : {};
+    return this.live && (this.inner.sessions.get(sessionId)?.threadId || isAmpThreadId(sessionId)) ? { background: WATCH_BACKGROUND } : {};
   }
 
   private async closeSession(request: v2.CloseSessionRequest): Promise<void> {

@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import type { AmpExecutionRequest, AmpStreamMessage, AmpTransport } from './amp-transport.js';
+import { followThreadEvents, ThreadEventsError, type ThreadEvent } from './amp-events.js';
 import { toStreamContent, type ExportedThreadMessage, type ThreadHistoryExporter } from './thread-history.js';
 
 const PAGE_SIZE = 100;
@@ -90,6 +91,34 @@ export class AmpApi {
 
   postMessage(threadId: string, message: string, signal?: AbortSignal) {
     return this.request<{ messageID: string }>(`/threads/${threadId}/messages`, { message }, signal);
+  }
+
+  /** Stops the running turn of one of the token owner's orb threads. */
+  interrupt(threadId: string) {
+    return this.request<unknown>(`/threads/${threadId}/interrupt`, {});
+  }
+
+  /** Where the thread's event log stands now, to stream only what comes next. */
+  async eventCursor(threadId: string, signal?: AbortSignal): Promise<number> {
+    return (await this.request<{ eventCursor: number }>(`/threads/${threadId}/messages?limit=1`, undefined, signal)).eventCursor;
+  }
+
+  /** One connection to the thread's Server-Sent Events; see `followThreadEvents`. */
+  async openEvents(threadId: string, cursor: number | undefined, signal: AbortSignal): Promise<ReadableStream<Uint8Array>> {
+    const query = cursor === undefined ? '' : `?cursor=${cursor}`;
+    const response = await this.fetcher(`${this.baseUrl}/threads/${threadId}/events${query}`, {
+      headers: { Authorization: `Bearer ${this.token()}`, Accept: 'text/event-stream' },
+      signal,
+    });
+    if (!response.ok || !response.body) {
+      const text = (await response.text().catch(() => '')).slice(0, 300);
+      throw new ThreadEventsError(response.status, `Amp event stream failed with ${response.status}: ${text}`);
+    }
+    return response.body;
+  }
+
+  events(threadId: string, options: { cursor?: number; signal: AbortSignal }): AsyncIterable<ThreadEvent> {
+    return followThreadEvents((id, cursor, signal) => this.openEvents(id, cursor, signal), threadId, options);
   }
 
   thread(threadId: string, signal?: AbortSignal) {
@@ -182,6 +211,119 @@ function settleFailedTools(content: unknown): unknown {
 
 const time = (value: unknown) => typeof value === 'string' ? Date.parse(value) || 0 : 0;
 
+type TurnMessage = ExportedThreadMessage & { createdAt?: string; usage?: ApiUsage };
+
+/** Tracks what a turn already reported, so a message or tool result is sent once. */
+class TurnReporter {
+  private readonly sent = new Set<string>();
+  private readonly sentResults = new Set<string>();
+
+  constructor(private readonly threadId: string) {}
+
+  /** The stream message for what is new in `message`, or undefined. */
+  report(message: TurnMessage, stopReason?: string): AmpStreamMessage | undefined {
+    const id = String(message.protocolMessageID);
+    const blocks = toStreamContent(settleFailedTools(message.content)) as { type?: string; tool_use_id?: string }[];
+    const fresh = message.role === 'assistant'
+      ? this.sent.has(id) ? [] : blocks
+      : blocks.filter((block) => block.type === 'tool_result' && block.tool_use_id && !this.sentResults.has(block.tool_use_id));
+    for (const block of fresh) if (block.tool_use_id) this.sentResults.add(block.tool_use_id);
+    if (message.role === 'assistant') this.sent.add(id);
+    if (fresh.length === 0) return undefined;
+    return {
+      type: message.role,
+      session_id: this.threadId,
+      message: {
+        id,
+        content: fresh,
+        ...(message.usage ? { usage: toStreamUsage(message.usage) } : {}),
+        ...(stopReason ? { stop_reason: stopReason } : {}),
+      } as AmpStreamMessage['message'],
+    };
+  }
+}
+
+const turnError = (threadId: string, error = 'Amp stopped this turn on an error. Open the thread in Amp for details.'): AmpStreamMessage =>
+  ({ type: 'result', subtype: 'error_during_execution', is_error: true, session_id: threadId, error });
+
+/**
+ * Follows a turn through the thread's event stream, from a cursor read before
+ * the prompt was posted. It ends when the agent is idle after answering it.
+ */
+async function* streamTurn(api: AmpApi, threadId: string, sentId: string | undefined, cursor: number, signal: AbortSignal): AsyncIterable<AmpStreamMessage> {
+  const reporter = new TurnReporter(threadId);
+  let promptSeen = false;
+  let answered = false;
+  let ready = false;
+  let state: string | undefined;
+  const done = () => ready && promptSeen && answered && state === 'idle';
+  for await (const event of api.events(threadId, { cursor, signal })) {
+    if (event.type === 'message') {
+      const message = normalize(event.message as ApiMessage) as TurnMessage;
+      if (message.role === 'user' && !promptSeen) {
+        // A new thread's first message is the prompt; otherwise it is the message this turn posted.
+        promptSeen = sentId ? event.message.messageID === sentId : true;
+        continue;
+      }
+      if (!promptSeen || (message as { state?: unknown }).state || message.role === 'info') continue;
+      const stopReason = message.role === 'assistant' ? event.message.stopReason : undefined;
+      const update = reporter.report(message, stopReason);
+      if (update) yield update;
+      if (stopReason === 'end_turn') answered = true;
+    } else if (event.type === 'agent_state') {
+      state = event.state;
+      if (ready && promptSeen && state === 'error') {
+        yield turnError(threadId, event.error ? `Amp stopped this turn: ${event.error}` : undefined);
+        return;
+      }
+    } else if (event.type === 'ready') {
+      ready = true;
+    } else if (event.type === 'cancelled' && promptSeen) {
+      yield turnError(threadId, 'The turn was interrupted in Amp.');
+      return;
+    } else if (event.type === 'archived') {
+      break;
+    }
+    if (done()) break;
+  }
+  if (!signal.aborted) yield { type: 'result', subtype: 'success', is_error: false, session_id: threadId };
+}
+
+/** The older way to follow a turn, for threads without an event stream. */
+async function* pollTurn(api: AmpApi, threadId: string, sentId: string | undefined, startedAt: number, intervalMs: number, signal: AbortSignal): AsyncIterable<AmpStreamMessage> {
+  const reporter = new TurnReporter(threadId);
+  let postedAt = 0;
+  let answered = false;
+  for (;;) {
+    const thread = await api.thread(threadId, signal);
+    const messages = await api.tail(threadId, signal);
+    const start = messages.findIndex((message) => sentId ? message.protocolMessageID === sentId : message.role === 'user');
+    const own = messages[start] as TurnMessage | undefined;
+    if (own && postedAt === 0) postedAt = time(own.createdAt);
+    // A busy thread queues the prompt, so work Amp is still finishing is reported until it is answered.
+    const isReply = (index: number) => own ? index > start : postedAt > 0;
+    const replies = messages.filter((message, index) => isReply(index) || time((message as TurnMessage).createdAt) > startedAt);
+    let complete = true;
+    for (const message of replies) {
+      if ((message as { state?: unknown }).state) { complete = false; break; }
+      if (message.role === 'assistant' && isReply(messages.indexOf(message))) answered = true;
+      const update = reporter.report(message as TurnMessage);
+      if (update) yield update;
+    }
+    const state = thread.agentState;
+    const settled = postedAt > 0 && state && state.state !== 'working' && time(state.updatedAt) > postedAt;
+    if (settled && state.state === 'error') {
+      yield turnError(threadId);
+      return;
+    }
+    if (settled && complete && answered) {
+      yield { type: 'result', subtype: 'success', is_error: false, session_id: threadId };
+      return;
+    }
+    await delay(intervalMs, signal);
+  }
+}
+
 /** Runs orb turns through the public API, for machines where the Amp CLI cannot start orbs. */
 export function createApiTransport(api: AmpApi, intervalMs = 2_000): AmpTransport {
   return {
@@ -193,8 +335,11 @@ export function createApiTransport(api: AmpApi, intervalMs = 2_000): AmpTranspor
       const startedAt = Date.now();
       let threadId: string;
       let sentId: string | undefined;
+      let cursor: number | undefined;
       if (typeof options.continue === 'string') {
         threadId = options.continue;
+        // Read before posting, so the stream cannot miss the start of the reply.
+        cursor = await api.eventCursor(threadId, signal).catch(() => undefined);
         sentId = (await api.postMessage(threadId, prompt, signal)).messageID;
       } else {
         const remote = options.project ? undefined : await gitRemote(options.cwd);
@@ -206,55 +351,25 @@ export function createApiTransport(api: AmpApi, intervalMs = 2_000): AmpTranspor
           ...(model ? { model } : {}),
           ...(options.effort ? { reasoningEffort: options.effort } : {}),
         }, signal)).thread.id;
+        cursor = 0;
       }
       yield { type: 'system', subtype: 'init', session_id: threadId };
 
-      const sent = new Set<string>();
-      const sentResults = new Set<string>();
-      let postedAt = 0;
-      let answered = false;
-      for (;;) {
-        const thread = await api.thread(threadId, signal);
-        const messages = await api.tail(threadId, signal);
-        const start = messages.findIndex((message) => sentId ? message.protocolMessageID === sentId : message.role === 'user');
-        const own = messages[start] as (ExportedThreadMessage & { createdAt?: string }) | undefined;
-        if (own && postedAt === 0) postedAt = time(own.createdAt);
-        // A busy thread queues the prompt, so work Amp is still finishing is reported until it is answered.
-        const isReply = (message: ExportedThreadMessage, index: number) => own ? index > start : postedAt > 0;
-        const replies = messages.filter((message, index) =>
-          isReply(message, index) || time((message as { createdAt?: string }).createdAt) > startedAt);
-        let complete = true;
-        for (const message of replies) {
-          if ((message as { state?: unknown }).state) { complete = false; break; }
-          const id = String(message.protocolMessageID);
-          const blocks = toStreamContent(settleFailedTools(message.content)) as { type?: string; tool_use_id?: string }[];
-          const fresh = message.role === 'assistant'
-            ? sent.has(id) ? [] : blocks
-            : blocks.filter((block) => block.type === 'tool_result' && block.tool_use_id && !sentResults.has(block.tool_use_id));
-          for (const block of fresh) if (block.tool_use_id) sentResults.add(block.tool_use_id);
-          if (message.role === 'assistant') {
-            sent.add(id);
-            if (isReply(message, messages.indexOf(message))) answered = true;
+      // Cancelling in the client stops the turn in Amp too.
+      const interrupt = () => { void api.interrupt(threadId).catch(() => {}); };
+      signal.addEventListener('abort', interrupt, { once: true });
+      try {
+        if (cursor !== undefined) {
+          try {
+            yield* streamTurn(api, threadId, sentId, cursor, signal);
+            return;
+          } catch (error) {
+            if (!(error instanceof ThreadEventsError && error.status === 404)) throw error;
           }
-          if (fresh.length === 0) continue;
-          const usage = (message as { usage?: ApiUsage }).usage;
-          yield {
-            type: message.role,
-            session_id: threadId,
-            message: { id, content: fresh, ...(usage ? { usage: toStreamUsage(usage) } : {}) } as AmpStreamMessage['message'],
-          };
         }
-        const state = thread.agentState;
-        const settled = postedAt > 0 && state && state.state !== 'working' && time(state.updatedAt) > postedAt;
-        if (settled && state.state === 'error') {
-          yield { type: 'result', subtype: 'error_during_execution', is_error: true, session_id: threadId, error: 'Amp stopped this turn on an error. Open the thread in Amp for details.' };
-          return;
-        }
-        if (settled && complete && answered) {
-          yield { type: 'result', subtype: 'success', is_error: false, session_id: threadId };
-          return;
-        }
-        await delay(intervalMs, signal);
+        yield* pollTurn(api, threadId, sentId, startedAt, intervalMs, signal);
+      } finally {
+        signal.removeEventListener('abort', interrupt);
       }
     },
   };
