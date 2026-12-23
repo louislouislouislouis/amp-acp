@@ -121,6 +121,7 @@ Clients that advertise `clientCapabilities.auth.terminal: true` receive a standa
 - **Session metadata** — each session publishes a title derived from the first prompt (60 characters, whitespace collapsed) and an `updatedAt` timestamp after every turn via `session_info_update`; both are persisted with the session mapping and restored on load or resume
 - **Session discovery and lifecycle** — `session/list` returns persisted sessions (including new sessions that have not started an Amp thread yet), while `session/delete` and `session/close` cancel active and queued work. Delete removes only amp-acp's local mapping; the Amp thread itself is retained
 - **Threads shared with you** — set `AMP_ACP_SHARED_THREADS` to list other users' Amp threads in `session/list`, read them, and continue from them in a thread of your own. See [Threads shared with you](#threads-shared-with-you)
+- **Amp Spaces** — set `AMP_ACP_SPACES` to list a Space and the threads it created. Your own threads continue in place; the others are read-only. See [Amp Spaces](#amp-spaces)
 - **Native thread lifecycle** — ACP clients can persist Amp's durable thread ID and archive or unarchive that exact thread
 - **Native steering** — local CLI sessions keep the Amp process alive across cancellation and send the replacement prompt with Amp's `steer` marker instead of queuing it as ordinary input
 - **Token usage** — each `session/prompt` answers with the turn's token usage (`PromptResponse.usage`: input, output, cache reads and writes), counted from the usage Amp reports for each model response
@@ -243,6 +244,18 @@ AMP_ACP_SHARED_THREADS='author:robert after:30d' amp-acp
 - The first prompt starts a **new** Amp thread that you own. amp-acp prefixes it with a link to the shared thread, so Amp reads it for context. Later prompts continue that new thread. amp-acp never writes to the shared thread.
 - After a restart, `session/load` replays the shared thread, then your continuation.
 - `session/delete` removes only the local record.
+
+### Amp Spaces
+
+A Space is a team chat thread that creates other threads, each owned by the person who asked for it. Set `AMP_ACP_SPACES` to one or more Space IDs or URLs:
+
+```bash
+AMP_ACP_SPACES='https://ampcode.com/threads/T-<space-id>' amp-acp
+```
+
+- `session/list` adds the Space as `<Space> · Space (read-only)` and the threads it created as `<Space> › <title>`. Threads you did not create end with `(read-only)`. Each row has `_meta.amp` with `spaceId`, `spaceTitle`, `kind` (`space` or `thread`), and `owned`, so a client can group them. amp-acp finds the threads with `amp threads search 'parent:<Space ID>'`, which returns direct children only.
+- A thread you created continues in place: amp-acp checks `id:<thread> author:me` and the thread's executor, then runs `amp threads continue <thread>` on its orb. Amp forwards your message to the Space.
+- The Space and other people's threads work like [threads shared with you](#threads-shared-with-you): replay, then a new thread of your own. The Amp CLI refuses to open a Space.
 
 ### Amp execution transport
 

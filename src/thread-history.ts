@@ -13,6 +13,8 @@ export interface ExportedThread {
   messages: ExportedThreadMessage[];
   title?: string;
   updatedAt?: string;
+  /** Amp's `meta.executorType`: `local-client`, `sandbox` (orb), or `virtual` (Space). */
+  executorType?: string;
 }
 
 export type ThreadHistoryExporter = (
@@ -26,6 +28,7 @@ function normalizeExport(value: ExportedThreadMessage[] | ExportedThread): Expor
     messages: Array.isArray(value.messages) ? value.messages : [],
     ...(typeof value.title === 'string' ? { title: value.title } : {}),
     ...(typeof value.updatedAt === 'string' ? { updatedAt: value.updatedAt } : {}),
+    ...(typeof value.executorType === 'string' ? { executorType: value.executorType } : {}),
   };
 }
 
@@ -56,11 +59,13 @@ export const exportThreadHistory: ThreadHistoryExporter = (threadId, cwd) => {
           messages?: ExportedThreadMessage[];
           title?: unknown;
           updatedAt?: unknown;
+          meta?: { executorType?: unknown };
         };
         resolve({
           messages: Array.isArray(thread.messages) ? thread.messages : [],
           ...(typeof thread.title === 'string' ? { title: thread.title } : {}),
           ...(typeof thread.updatedAt === 'string' ? { updatedAt: thread.updatedAt } : {}),
+          ...(typeof thread.meta?.executorType === 'string' ? { executorType: thread.meta.executorType } : {}),
         });
       } catch (e) {
         reject(new Error(`failed to parse amp threads export output: ${e}`));

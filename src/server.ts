@@ -59,14 +59,19 @@ import {
   stopReasonFromAssistant,
 } from './turn-events.js';
 import { createAcpConversionState, toAcpNotifications, type AcpConversionState } from './to-acp.js';
-import { exportThreadDetails, exportThreadHistory, historyToNotifications, type ThreadHistoryExporter } from './thread-history.js';
+import { exportThreadDetails, exportThreadHistory, historyToNotifications, type ExportedThread, type ThreadHistoryExporter } from './thread-history.js';
 import {
   SHARED_TITLE_PREFIX,
+  executorForThread,
   findSharedThreads,
+  findSpaceThreads,
   isSharedSessionId,
+  ownsThread,
   searchThreadsWithCli,
   sharedThreadsQuery,
+  spaceIds,
   spacePostsAsText,
+  spaceThreadTitle,
   withSharedThreadReference,
   type ThreadSearch,
 } from './shared-threads.js';
@@ -454,6 +459,8 @@ interface SessionState {
   /** Set by session/delete so a finishing turn cannot recreate the record. */
   deleted?: boolean;
   acpState: AcpConversionState;
+  /** For a `T-…` session: whether its thread is the user's own, so turns continue it in place. */
+  ownsSourceThread?: boolean;
 }
 
 interface InitializeResponseWithAgentInfo extends InitializeResponse {
@@ -500,6 +507,8 @@ export class AmpAcpAgent {
   private discoverPluginModes: (cwd: string) => PluginAgentMode[];
   private discoverModels: (cwd: string) => DiscoveredAmpModel[];
   private searchThreads: ThreadSearch;
+  /** Titles of the Space rows last listed, reused when a session loads. */
+  private listedTitles = new Map<string, string>();
 
   constructor(
     client: AcpClient,
@@ -613,7 +622,7 @@ export class AmpAcpAgent {
 
     // A shared session replays the other user's thread, then the user's own continuation.
     const shared = isSharedSessionId(params.sessionId);
-    const threadIds = [...(shared ? [params.sessionId] : []), ...(session.threadId ? [session.threadId] : [])];
+    const threadIds = [...new Set([...(shared ? [params.sessionId] : []), ...(session.threadId ? [session.threadId] : [])])];
     if (threadIds.length > 0) {
       const state = createAcpConversionState();
       for (const threadId of threadIds) {
@@ -630,8 +639,12 @@ export class AmpAcpAgent {
             .trim()
             .slice(0, MAX_SESSION_TITLE_LENGTH)
             .trim();
+          if (shared && threadId === params.sessionId) {
+            await this.resolveSourceThread(params.sessionId, session, thread);
+          }
           if (exportedTitle && threadId === threadIds[0]) {
-            session.title = shared ? `${SHARED_TITLE_PREFIX}${exportedTitle}` : exportedTitle;
+            session.title = this.listedTitles.get(params.sessionId)
+              ?? (shared && !session.ownsSourceThread ? `${SHARED_TITLE_PREFIX}${exportedTitle}` : exportedTitle);
           }
           if (thread.updatedAt) session.updatedAt = thread.updatedAt;
           const messages = threadId === params.sessionId && shared ? spacePostsAsText(thread.messages) : thread.messages;
@@ -685,6 +698,26 @@ export class AmpAcpAgent {
       updatedAt: new Date().toISOString(),
       acpState: createAcpConversionState(),
     };
+  }
+
+  /**
+   * A `T-…` session continues its own thread when the user created it and the
+   * CLI accepts it; otherwise turns go to a new thread. Checked once per process.
+   */
+  private async resolveSourceThread(sessionId: string, s: SessionState, exported?: ExportedThread): Promise<void> {
+    if (s.ownsSourceThread !== undefined || (s.threadId && s.threadId !== sessionId)) return;
+    try {
+      exported ??= await exportThreadDetails(this.exportThread, sessionId, s.cwd, 1, 0);
+      const executor = executorForThread(exported.executorType);
+      s.ownsSourceThread = executor !== undefined && await ownsThread(this.searchThreads, sessionId);
+      if (s.ownsSourceThread && executor) {
+        s.threadId = sessionId;
+        s.executor = executor;
+        await this.persistSessionQuiet(sessionId, s);
+      }
+    } catch (e) {
+      console.error(`[acp] failed to check ownership of thread ${sessionId}`, e);
+    }
   }
 
   /** A stored session, or a new one over a thread another user shared. */
@@ -943,13 +976,39 @@ export class AmpAcpAgent {
     }));
     if (offset === 0) {
       const known = new Set(mappings.map((mapping) => mapping.sessionId));
-      sessions.push(...(await this.listSharedSessions(params.cwd)).filter((session) => !known.has(session.sessionId)));
+      for (const session of [...await this.listSpaceSessions(params.cwd), ...await this.listSharedSessions(params.cwd)]) {
+        if (known.has(session.sessionId)) continue;
+        known.add(session.sessionId);
+        sessions.push(session);
+      }
     }
     const nextOffset = offset + page.length;
     return {
       sessions,
       ...(nextOffset < filtered.length ? { nextCursor: encodeSessionCursor(nextOffset) } : {}),
     };
+  }
+
+  /** Spaces from `AMP_ACP_SPACES` and the threads they created. A failed search skips that Space. */
+  private async listSpaceSessions(cwd: string | null | undefined): Promise<SessionInfo[]> {
+    const ids = spaceIds();
+    if (ids.length === 0) return [];
+    const sessionCwd = cwd && path.isAbsolute(cwd) ? cwd : process.cwd();
+    const spaces = await Promise.all(ids.map((id) => findSpaceThreads(this.searchThreads, id, SESSION_LIST_PAGE_SIZE).catch((e) => {
+      console.error(`[acp] failed to list Space ${id}`, e);
+      return [];
+    })));
+    return spaces.flat().map((row) => {
+      const title = spaceThreadTitle(row);
+      this.listedTitles.set(row.thread.id, title);
+      return {
+        sessionId: row.thread.id,
+        cwd: sessionCwd,
+        title,
+        ...(row.thread.updatedAt ? { updatedAt: row.thread.updatedAt } : {}),
+        _meta: { amp: { spaceId: row.spaceId, spaceTitle: row.spaceTitle, kind: row.kind, owned: row.owned } },
+      };
+    });
   }
 
   /** Threads other users share, opt-in with `AMP_ACP_SHARED_THREADS`. A failed search lists none. */
@@ -1136,14 +1195,17 @@ export class AmpAcpAgent {
     turn: ActiveTurn,
   ): Promise<PromptResponse> {
     const shared = isSharedSessionId(params.sessionId);
-    if (shared && s.threadId === params.sessionId) {
+    if (shared) await this.resolveSourceThread(params.sessionId, s);
+    const ownSource = shared && s.ownsSourceThread === true;
+    if (shared && !ownSource && s.threadId === params.sessionId) {
       throw RequestError.internalError(undefined, `Refusing to write to shared Amp thread ${params.sessionId}`);
     }
     const prompt = shared && !s.threadId ? withSharedThreadReference(params.prompt, params.sessionId) : params.prompt;
     const { textInput, content, hasImages } = preparePrompt(prompt);
     if (!s.title) s.title = titleFromPrompt(params.prompt);
 
-    const transport = s.executor === 'orb' ? this.orbTransport : this.transport;
+    // The SDK adds `--mode medium`, which would switch the mode of an existing orb thread.
+    const transport = s.executor === 'orb' && !ownSource ? this.orbTransport : this.transport;
     if (transport.name === 'cli') s.processStarted = true;
     // Effort needs a model, and explicit models always run through the CLI.
     const effort: AmpEffort | undefined = s.model && s.effort !== 'auto' ? s.effort : undefined;
@@ -1159,7 +1221,8 @@ export class AmpAcpAgent {
 
     if (s.executor === 'orb') {
       const project = process.env.AMP_ACP_ORB_PROJECT?.trim();
-      if (project) options.project = project;
+      // An existing orb thread keeps its own project.
+      if (project && !ownSource) options.project = project;
     } else {
       if (s.mode === 'bypass') {
         options.dangerouslyAllowAll = true;
@@ -1211,7 +1274,7 @@ export class AmpAcpAgent {
           if (s.threadId && s.threadId !== message.session_id) {
             throw new Error(`Amp changed thread ID from ${s.threadId} to ${message.session_id}`);
           }
-          if (shared && message.session_id === params.sessionId) {
+          if (shared && !ownSource && message.session_id === params.sessionId) {
             throw new Error(`Amp ran a turn in shared thread ${params.sessionId}`);
           }
           if (!s.threadId) {

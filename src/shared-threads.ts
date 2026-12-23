@@ -41,6 +41,56 @@ export async function findSharedThreads(search: ThreadSearch, query: string, lim
   return all.filter((thread) => isAmpThreadId(thread.id) && !own.has(thread.id));
 }
 
+/** Space IDs from `AMP_ACP_SPACES`: thread IDs or URLs, in any separator. */
+export function spaceIds(value = process.env.AMP_ACP_SPACES): string[] {
+  const ids = value?.match(/T-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi) ?? [];
+  return [...new Set(ids)];
+}
+
+export interface SpaceThread {
+  thread: SharedThread;
+  spaceId: string;
+  spaceTitle: string;
+  kind: 'space' | 'thread';
+  /** The user created it, so turns can continue it in place. */
+  owned: boolean;
+}
+
+/** A Space and the threads it created. Amp search only finds direct children. */
+export async function findSpaceThreads(search: ThreadSearch, spaceId: string, limit: number): Promise<SpaceThread[]> {
+  const [space, children, mine] = await Promise.all([
+    search(`id:${spaceId}`, 1),
+    search(`parent:${spaceId}`, limit),
+    search(`parent:${spaceId} author:me`, limit),
+  ]);
+  const spaceTitle = space[0]?.title?.trim() || spaceId;
+  const own = new Set(mine.map((thread) => thread.id));
+  return [
+    { thread: space[0] ?? { id: spaceId }, spaceId, spaceTitle, kind: 'space', owned: false },
+    ...children
+      .filter((thread) => isAmpThreadId(thread.id) && thread.id !== spaceId)
+      .map((thread): SpaceThread => ({ thread, spaceId, spaceTitle, kind: 'thread', owned: own.has(thread.id) })),
+  ];
+}
+
+/** Rows of one Space share a title prefix, so they sit together in a client's list. */
+export function spaceThreadTitle(row: SpaceThread): string {
+  if (row.kind === 'space') return `${row.spaceTitle} · Space (read-only)`;
+  const title = row.thread.title?.trim() || row.thread.id;
+  return `${row.spaceTitle} › ${title}${row.owned ? '' : ' (read-only)'}`;
+}
+
+export async function ownsThread(search: ThreadSearch, threadId: string): Promise<boolean> {
+  return (await search(`id:${threadId} author:me`, 1)).some((thread) => thread.id === threadId);
+}
+
+/** How a thread the user owns continues: Spaces refuse the CLI, so they get none. */
+export function executorForThread(executorType: string | undefined): 'local' | 'orb' | undefined {
+  if (executorType === 'local-client' || executorType === 'local') return 'local';
+  if (executorType === 'sandbox' || executorType === 'orb') return 'orb';
+  return undefined;
+}
+
 export const searchThreadsWithCli: ThreadSearch = (query, limit) => {
   const command = process.env.AMP_CLI_PATH ?? 'amp';
   return new Promise((resolve, reject) => {
