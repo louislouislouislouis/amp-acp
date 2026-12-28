@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { followThreadEvents, ThreadEventsError, type ThreadEvent } from './amp-events.js';
 import {
   isAmpThreadId,
   type AmpApprovalDecision,
@@ -303,6 +304,30 @@ export class AmpApi {
     } finally {
       clearTimeout(timeout);
     }
+  }
+
+  /** Where the thread's event log stands now, to stream only what comes next. */
+  async eventCursor(threadId: string, signal?: AbortSignal): Promise<number> {
+    return (await this.request<{ eventCursor: number }>(`/threads/${threadId}/messages?limit=1`, undefined, signal)).eventCursor;
+  }
+
+  /** One connection to the thread's Server-Sent Events; see `followThreadEvents`. */
+  async openEvents(threadId: string, cursor: number | undefined, signal: AbortSignal): Promise<ReadableStream<Uint8Array>> {
+    const query = cursor === undefined ? '' : `?cursor=${cursor}`;
+    const response = await this.fetcher(`${this.baseUrl}/threads/${threadId}/events${query}`, {
+      headers: { Authorization: `Bearer ${this.token()}`, Accept: 'text/event-stream' },
+      signal,
+    });
+    if (!response.ok || !response.body) {
+      const text = (await response.text().catch(() => '')).slice(0, 300);
+      throw new ThreadEventsError(response.status, `Amp event stream failed with ${response.status}: ${text}`);
+    }
+    return response.body;
+  }
+
+  /** The thread's events from `cursor` on, reconnecting as the server closes the stream. */
+  events(threadId: string, options: { cursor?: number; signal: AbortSignal }): AsyncIterable<ThreadEvent> {
+    return followThreadEvents((id, cursor, signal) => this.openEvents(id, cursor, signal), threadId, options);
   }
 
   /** Lists the token owner's threads through `GET /user/threads`, following cursors. */
@@ -783,6 +808,17 @@ export function createApiTransport(api: AmpApi, intervalMs = 2_000): AmpTranspor
 export function ampApiFromEnv(): AmpApi | undefined {
   const file = process.env.AMP_ACP_API_TOKEN_FILE?.trim();
   if (!file) return undefined;
+  const base = process.env.AMP_ACP_API_BASE_URL?.trim().replace(/\/+$/, '');
+  return new AmpApi(() => readFileSync(file, 'utf8').trim(), fetch, base || undefined);
+}
+
+/**
+ * The API client for event streams only. `AMP_ACP_EVENTS_TOKEN_FILE` lets live
+ * follow stream events with a read-only token while turns and history keep using the CLI.
+ */
+export function ampEventsApiFromEnv(): AmpApi | undefined {
+  const file = process.env.AMP_ACP_EVENTS_TOKEN_FILE?.trim();
+  if (!file) return ampApiFromEnv();
   const base = process.env.AMP_ACP_API_BASE_URL?.trim().replace(/\/+$/, '');
   return new AmpApi(() => readFileSync(file, 'utf8').trim(), fetch, base || undefined);
 }
