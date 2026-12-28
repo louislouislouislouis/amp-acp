@@ -27,6 +27,8 @@ export interface FollowSink {
   state(state: FollowState): Promise<void>;
   /** Rewrites messages before they are shown, such as a Space's posts. */
   view?(messages: ExportedThreadMessage[]): ExportedThreadMessage[];
+  /** Resolves the author heading for an outside human message, or undefined for the default. */
+  author?(message: ExportedThreadMessage): Promise<string | undefined>;
 }
 
 const TERMINAL_RUN_STATUS = new Set(['done', 'error', 'cancelled', 'rejected-by-user']);
@@ -61,11 +63,12 @@ const blocks = (message: ExportedThreadMessage): Block[] =>
 const QUOTE_LIMIT = 1_500;
 
 /** Clients drop user messages they did not send, so show those as a quote instead. */
-export function quoteOutsideMessage(update: SessionUpdate): SessionUpdate {
+export function quoteOutsideMessage(update: SessionUpdate, author?: string): SessionUpdate {
   if (update.sessionUpdate !== 'user_message_chunk' || update.content.type !== 'text') return update;
   const text = update.content.text.trim();
   const shown = text.length > QUOTE_LIMIT ? `${text.slice(0, QUOTE_LIMIT)}…` : text;
-  const quote = ['**Sent to Amp outside this app**', '', ...shown.split('\n')].map((line) => `> ${line}`.trimEnd());
+  const heading = author?.trim() || 'Sent to Amp outside this app';
+  const quote = [`**${heading}**`, '', ...shown.split('\n')].map((line) => `> ${line}`.trimEnd());
   return {
     ...update,
     sessionUpdate: 'agent_message_chunk',
@@ -118,6 +121,15 @@ export class ThreadFollower {
     return this.sink.view ? this.sink.view([message]) : [message];
   }
 
+  private async author(message: ExportedThreadMessage): Promise<string | undefined> {
+    if (!this.sink.author) return undefined;
+    try {
+      return await this.sink.author(message);
+    } catch {
+      return undefined;
+    }
+  }
+
   async tick(marker: string | undefined): Promise<void> {
     if (this.ownTurn || marker === undefined) return;
     const pending = this.open !== 'idle' || this.busy || this.settling || !this.baselined;
@@ -132,7 +144,7 @@ export class ThreadFollower {
     this.marker = marker;
 
     if (!this.baselined) this.baseline(snapshot);
-    const { updates, complete } = this.collect(snapshot);
+    const { updates, complete } = await this.collect(snapshot);
     const state = classifyAgentState(snapshot.agentState);
 
     this.busy = state !== 'idle';
@@ -161,7 +173,7 @@ export class ThreadFollower {
     this.baselined = true;
   }
 
-  private collect(snapshot: ThreadSnapshot): { updates: SessionUpdate[]; complete: boolean } {
+  private async collect(snapshot: ThreadSnapshot): Promise<{ updates: SessionUpdate[]; complete: boolean }> {
     const updates: SessionUpdate[] = [];
     for (const message of snapshot.messages) {
       const key = messageKey(message);
@@ -180,8 +192,12 @@ export class ThreadFollower {
         return [{ ...block, run: { status: 'done', result: typeof error === 'string' ? error : JSON.stringify(error) } }];
       });
       if (content.length === 0) continue;
-      for (const notification of historyToNotifications(this.shown({ ...message, content }), '', this.conversion)) {
-        updates.push(quoteOutsideMessage(notification.update));
+      const notifications = historyToNotifications(this.shown({ ...message, content }), '', this.conversion);
+      const author = notifications.some((notification) => notification.update.sessionUpdate === 'user_message_chunk')
+        ? await this.author(message)
+        : undefined;
+      for (const notification of notifications) {
+        updates.push(quoteOutsideMessage(notification.update, author));
       }
     }
     return { updates, complete: true };
@@ -338,6 +354,15 @@ export class StreamFollower implements Follower {
     return this.sink.view ? this.sink.view([message]) : [message];
   }
 
+  private async author(message: ExportedThreadMessage): Promise<string | undefined> {
+    if (!this.sink.author) return undefined;
+    try {
+      return await this.sink.author(message);
+    } catch {
+      return undefined;
+    }
+  }
+
   stop(): void {
     this.controller.abort();
   }
@@ -380,9 +405,12 @@ export class StreamFollower implements Follower {
     });
     const created = message.createdAt ? Date.parse(message.createdAt) : NaN;
     if (this.ownTurn || content.length === 0 || created < this.cutoff) return;
-    const updates = historyToNotifications(this.shown({ ...message, content }), '', this.conversion)
-      .map((notification) => quoteOutsideMessage(notification.update));
-    if (updates.length === 0) return;
+    const notifications = historyToNotifications(this.shown({ ...message, content }), '', this.conversion);
+    if (notifications.length === 0) return;
+    const author = notifications.some((notification) => notification.update.sessionUpdate === 'user_message_chunk')
+      ? await this.author(message)
+      : undefined;
+    const updates = notifications.map((notification) => quoteOutsideMessage(notification.update, author));
     if (this.open === 'idle') {
       this.open = 'running';
       await this.sink.state('running');
