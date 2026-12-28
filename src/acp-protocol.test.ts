@@ -528,6 +528,7 @@ describe('ACP Protocol End-to-End', () => {
       'ship',
       'update-base',
       'refactor-commits',
+      'sync',
     ]);
   });
 

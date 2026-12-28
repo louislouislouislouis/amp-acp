@@ -19,6 +19,8 @@ export interface ExportedThread {
   updatedAt?: string;
   /** Amp's model id or agent mode key pinned on the thread, when exported. */
   agentMode?: string;
+  /** Amp's `meta.executorType`: `local-client`, `sandbox` (orb), or `virtual` (Space). */
+  executorType?: string;
 }
 
 export type ThreadHistoryExporter = (
@@ -119,6 +121,7 @@ function normalizeExport(value: ExportedThreadMessage[] | ExportedThread): Expor
     ...(typeof value.title === 'string' ? { title: value.title } : {}),
     ...(typeof value.updatedAt === 'string' ? { updatedAt: value.updatedAt } : {}),
     ...(typeof value.agentMode === 'string' ? { agentMode: value.agentMode } : {}),
+    ...(typeof value.executorType === 'string' ? { executorType: value.executorType } : {}),
   };
 }
 
@@ -150,7 +153,7 @@ export const exportThreadHistory: ThreadHistoryExporter = (threadId, cwd) => {
           title?: unknown;
           updatedAt?: unknown;
           agentMode?: unknown;
-          meta?: { agentMode?: unknown; threadModel?: { model?: unknown } };
+          meta?: { agentMode?: unknown; threadModel?: { model?: unknown }; executorType?: unknown };
         };
         const agentMode = typeof thread.agentMode === 'string'
           ? thread.agentMode
@@ -164,6 +167,7 @@ export const exportThreadHistory: ThreadHistoryExporter = (threadId, cwd) => {
           ...(typeof thread.title === 'string' ? { title: thread.title } : {}),
           ...(typeof thread.updatedAt === 'string' ? { updatedAt: thread.updatedAt } : {}),
           ...(agentMode ? { agentMode } : {}),
+          ...(typeof thread.meta?.executorType === 'string' ? { executorType: thread.meta.executorType } : {}),
         });
       } catch (e) {
         reject(new Error(`failed to parse amp threads export output: ${e}`));

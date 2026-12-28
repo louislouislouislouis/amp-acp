@@ -121,6 +121,8 @@ Clients that advertise `clientCapabilities.auth.terminal: true` receive a standa
 - **Session resume** — `session/load` reattaches to the underlying Amp thread after amp-acp restarts, so ACP clients can reopen earlier sessions
 - **Session metadata** — each session publishes a title derived from the first prompt (client instruction and metadata wrappers are ignored, whitespace is collapsed, and the text is truncated to 60 characters) and an `updatedAt` timestamp after every turn via `session_info_update`; both are persisted with the session mapping and restored on load or resume, and a new Amp thread receives the cleaned title through `--title`
 - **Session discovery and lifecycle** — `session/list` returns persisted sessions (including new sessions that have not started an Amp thread yet; a new session that never gets a prompt is dropped on close or process exit), and can also merge existing Amp threads; while `session/delete` and `session/close` cancel active and queued work. Delete removes only amp-acp's local mapping; the Amp thread itself is retained. `session/status` reports `open` or `saved` without side effects, and `session/options` returns the config options a session would start with without creating or loading one
+- **Threads shared with you** — set `AMP_ACP_SHARED_THREADS` to list other users' Amp threads in `session/list`, read them, and continue from them in a thread of your own. See [Threads shared with you](#threads-shared-with-you)
+- **Amp Spaces** — set `AMP_ACP_SPACES` to list a Space and the threads it created. Your own threads continue in place; the others are read-only. See [Amp Spaces](#amp-spaces)
 - **Native thread lifecycle** — `session/archive`, `session/unarchive`, and `session/set_title` archive, unarchive, and rename the session's Amp thread. The older `amp-acp/thread-lifecycle` extension still works
 - **Native steering** — local CLI sessions keep the Amp process alive across cancellation and send the replacement prompt with Amp's `steer` marker instead of queuing it as ordinary input
 - **Token usage** — each `session/prompt` answers with the turn's token usage (`PromptResponse.usage`: input, output, cache reads and writes), counted from the usage Amp reports for each model response
@@ -270,6 +272,37 @@ These environment variables configure additional thread creation options. They a
 | `AMP_ACP_ORB_PROFILE` | `--profile` | Orb sessions only; Desktop Chrome profile |
 | `AMP_ACP_RUNNER_ID` | `--executor runner:<id>` / SDK `runnerId` | Local sessions only; starts the new thread on a runner |
 | `AMP_ACP_RUNNER_DIR` | `--runner-dir` / SDK `runnerDir` | Used with `AMP_ACP_RUNNER_ID` |
+
+### Threads shared with you
+
+Amp does not list threads that other people share with you, but you can read them by ID. Set `AMP_ACP_SHARED_THREADS` to an `amp threads search` query, such as `author:robert after:30d`, or to `1` for `after:14d`:
+
+```bash
+AMP_ACP_SHARED_THREADS='author:robert after:30d' amp-acp
+```
+
+- `session/list` adds the matching threads you did not create, as `Shared: <title>`. The session ID is the Amp thread ID. amp-acp runs `amp threads search` twice: once with the query, once with `author:me` appended, and drops the threads in the second list.
+- `session/load` and `session/resume` open such an ID without a stored mapping. Load replays the thread from `amp threads export`. Space `post` calls replay as agent text.
+- The first prompt starts a **new** Amp thread that you own. amp-acp prefixes it with a link to the shared thread, so Amp reads it for context. Later prompts continue that new thread. amp-acp never writes to the shared thread.
+- After a restart, `session/load` replays the shared thread, then your continuation.
+- `session/delete` removes only the local record.
+
+### Amp Spaces
+
+A Space is a team chat thread that creates other threads, each owned by the person who asked for it. Set `AMP_ACP_SPACES` to one or more Space IDs or URLs, each with an optional `=<Amp project>` for the threads you start there:
+
+```bash
+AMP_ACP_SPACES='https://ampcode.com/threads/T-<space-id>=acme/web' amp-acp
+```
+
+- `session/list` adds the Space as `<Space> · Space (read-only)` and the threads it created as `<Space> › <title>`. Threads you did not create end with `(read-only)`. Each row has `_meta.amp` with `spaceId`, `spaceTitle`, `kind` (`space` or `thread`), and `owned`. amp-acp finds the threads with `amp threads search 'parent:<Space ID>'`, which returns direct children only. Rows for threads that a listed session already continues are left out.
+- A thread you created continues in place: amp-acp checks `id:<thread> author:me` and the thread's executor, then runs `amp threads continue <thread>` on its orb. Amp forwards your message to the Space.
+- A message in another user's Space thread starts a **new** thread of yours in the same Space (`amp -x --orb-execute --space <Space> --project <project>`), with a link to the thread it came from. Later messages continue that new thread.
+- The Amp CLI cannot post in the chat of a Space you do not own. A message in the Space session runs no Amp turn; amp-acp answers with what you can do instead.
+- New sessions get an **Amp Space** option. Pick a Space before the first message, and the first turn starts a thread of yours in that Space, on an orb. Set `AMP_ACP_DEFAULT_SPACE` to a Space ID or URL to start every new session there; a client that hides the option can then run one agent per Space.
+- Replays and `/sync` show the Space's worker reports as Markdown: the person's message as a quote, and the thread's answer as text.
+- `/sync` shows the messages Amp added to the session's threads since you last looked, without an Amp turn. amp-acp also shows them at the start of each turn in a session over a `T-…` thread. Clients that drop updates outside a turn need this, because Amp has no push.
+- When the client is T3 Code, amp-acp puts the T3 thread of each Space session in a thread group named after the Space, through T3's `acp-mcp-call`. T3 needs **Labs › Thread groups** on and accepts the call only during a turn, so the group appears after the first message or `/sync`.
 
 ### Amp execution transport
 

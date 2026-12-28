@@ -83,8 +83,31 @@ import {
   listAmpThreadsFromCli,
   type AmpThreadLister,
   type AmpThreadSummary,
+  type ExportedThread,
   type ThreadHistoryExporter,
 } from './thread-history.js';
+import {
+  SHARED_TITLE_PREFIX,
+  ampThreadUrl,
+  executorForThread,
+  findSharedThreads,
+  findSpaceThreads,
+  isSharedSessionId,
+  ownsThread,
+  searchThreadsWithCli,
+  sharedThreadsQuery,
+  settledLength,
+  spaceConfigs,
+  spaceGroup,
+  spaceIds,
+  spacePostsAsText,
+  spaceThreadTitle,
+  withSharedThreadReference,
+  withSpaceThreadReference,
+  type ThreadSearch,
+} from './shared-threads.js';
+import { findT3McpServer, groupT3Thread, type GroupT3Thread, type T3McpServer } from './t3-groups.js';
+import { quoteOutsideMessage } from './live-follow.js';
 import path from 'node:path';
 import packageJson from '../package.json';
 
@@ -95,6 +118,8 @@ const CONFIG_AMP_MODEL = 'amp-model';
 const MODEL_DEFAULT_VALUE = 'default';
 const CONFIG_EXECUTOR = 'execution-environment';
 const CONFIG_SPEED = 'speed';
+const CONFIG_SPACE = 'amp-space';
+const NO_SPACE = 'none';
 const CONFIG_REASONING_EFFORT = 'reasoning-effort';
 const THREAD_SPEEDS = ['standard', 'fast', 'plaid', 'pro'] as const;
 const THREAD_VISIBILITIES = ['private', 'unlisted', 'public', 'workspace', 'group'] as const;
@@ -128,6 +153,12 @@ function stripClientWrappers(text: string): string {
     .replace(CLIENT_WRAPPER_BLOCK, (block, tag: string) => IGNORED_TITLE_TAGS.test(tag) ? '' : block)
     .replace(/<\/?(?:user_request|user_message|message)\b[^>]*>/gi, ' ')
     .replace(/^\s*\[T3 Code:[^\]]*\]\s*/i, '');
+}
+
+/** The user's own words: T3 wraps them in `<user_request>` after its instructions. */
+function userRequestText(prompt: PromptRequest['prompt']): string {
+  const text = prompt.map((block) => (block.type === 'text' ? block.text : '')).join('');
+  return (text.match(/<user_request>([\s\S]*?)<\/user_request>/)?.[1] ?? text).trim();
 }
 
 /** Derive a stable title from the first user turn without calling a model. */
@@ -263,6 +294,10 @@ const AVAILABLE_COMMANDS: AvailableCommand[] = [
     description: "Restack and refactor the branch's commits with Amp's refactor-commits prompt",
     input: { hint: 'optional refactor instructions' },
   },
+  {
+    name: 'sync',
+    description: 'Show what changed in the Amp thread since you last looked, without an Amp turn',
+  },
 ];
 
 type PermissionMode = typeof PERMISSION_MODES[number];
@@ -388,8 +423,21 @@ function supportedEffort(s: Pick<SessionState, 'model' | 'models'>, effort: Reas
 }
 
 function buildSessionConfigOptions(
-  s: Pick<SessionState, 'mode' | 'model' | 'agentMode' | 'models' | 'agentModes' | 'executor' | 'speed' | 'effort'>,
+  s: Pick<SessionState, 'mode' | 'model' | 'agentMode' | 'models' | 'agentModes' | 'executor' | 'speed' | 'effort' | 'space'>,
+  spaces: { id: string; title: string }[] = [],
 ): SessionConfigOption[] {
+  const spaceOption: SessionConfigOption[] = spaces.length === 0 ? [] : [{
+    type: 'select',
+    id: CONFIG_SPACE,
+    name: 'Amp Space',
+    description: "Start this thread in an Amp Space. It runs on an orb in the Space's project, and the Space's people see it.",
+    category: 'mode',
+    currentValue: s.space ?? NO_SPACE,
+    options: [
+      { value: NO_SPACE, name: 'No Space' },
+      ...spaces.map((space) => ({ value: space.id, name: space.title })),
+    ],
+  }];
   const currentModel = s.model ?? s.agentMode;
   const modelOptions: { value: string; name: string; description?: string }[] = [
     {
@@ -415,6 +463,7 @@ function buildSessionConfigOptions(
     modelOptions.push({ value: currentModel, name: currentModel, description: 'Custom selection, resolved by Amp.' });
   }
   return [
+    ...spaceOption,
     {
       type: 'select',
       id: CONFIG_EXECUTOR,
@@ -571,6 +620,16 @@ interface SessionState {
   /** The client set the title before Amp created the thread; pass it as `--title`. */
   titlePending?: boolean;
   acpState: AcpConversionState;
+  /** For a `T-…` session: whether its thread is the user's own, so turns continue it in place. */
+  ownsSourceThread?: boolean;
+  /** Amp Space of the session: a Space, one of its threads, or a new thread started in it. */
+  space?: string;
+  /** Messages already shown per Amp thread; `/sync` shows the rest. */
+  seen: Record<string, number>;
+  /** T3 Code's MCP bridge, used to put the T3 thread in its Space's group. */
+  t3Mcp?: T3McpServer;
+  /** Group the T3 thread was put in, or tried, during this process. */
+  groupedAs?: string;
 }
 
 interface InitializeResponseWithAgentInfo extends InitializeResponse {
@@ -608,6 +667,10 @@ interface AmpAcpAgentOptions {
   discoverModels?: (cwd: string) => DiscoveredAmpModel[];
   /** Override Amp thread listing for `session/list`; tests inject a stub. */
   listAmpThreads?: AmpThreadLister;
+  /** Thread search behind shared-thread listing; tests pass a stub. */
+  searchThreads?: ThreadSearch;
+  /** Puts a T3 thread in a group; tests pass a stub. */
+  groupT3Thread?: GroupT3Thread;
 }
 
 export class AmpAcpAgent {
@@ -627,6 +690,13 @@ export class AmpAcpAgent {
   private discoverPluginModes: (cwd: string) => PluginAgentMode[];
   private discoverModels: (cwd: string) => DiscoveredAmpModel[];
   private listAmpThreads?: AmpThreadLister;
+  private searchThreads: ThreadSearch;
+  /** Titles of the Space rows last listed, reused when a session loads. */
+  private listedTitles = new Map<string, string>();
+  private spaceTitles = new Map<string, string>();
+  /** Space of each Space thread seen in a listing. */
+  private spaceOfThread = new Map<string, string>();
+  private groupThread: GroupT3Thread;
 
   constructor(
     client: AcpClient,
@@ -646,6 +716,8 @@ export class AmpAcpAgent {
     this.replayRetry = options.replayRetry ?? { attempts: 5, delayMs: 2000 };
     this.discoverPluginModes = options.discoverPluginModes ?? discoverPluginModesFromDir;
     this.discoverModels = options.discoverModels ?? discoverModelsFromCli;
+    this.searchThreads = options.searchThreads ?? searchThreadsWithCli;
+    this.groupThread = options.groupT3Thread ?? groupT3Thread;
   }
 
   async initialize(request: InitializeRequest): Promise<InitializeResponseWithAgentInfo> {
@@ -718,13 +790,20 @@ export class AmpAcpAgent {
     const cwd = params.cwd || process.cwd();
 
     const session = this.createSessionState(cwd, mcpConfig);
+    session.t3Mcp = findT3McpServer(params.mcpServers);
+    // A client can run one agent per Space, each starting its new threads there.
+    const defaultSpace = spaceIds(process.env.AMP_ACP_DEFAULT_SPACE ?? '')[0];
+    if (defaultSpace) {
+      session.space = defaultSpace;
+      session.executor = 'orb';
+    }
     this.sessions.set(sessionId, session);
     this.unusedSessions.add(sessionId);
     await this.persistSessionQuiet(sessionId, session);
 
     const result: NewSessionResponse = {
       sessionId,
-      configOptions: buildSessionConfigOptions(session),
+      configOptions: buildSessionConfigOptions(session, await this.spaceChoices(sessionId, session)),
     };
 
     setImmediate(async () => {
@@ -762,6 +841,7 @@ export class AmpAcpAgent {
       mcpStatuses: new Map(),
       updatedAt: new Date().toISOString(),
       acpState: createAcpConversionState(),
+      seen: {},
     };
   }
 
@@ -775,10 +855,11 @@ export class AmpAcpAgent {
       }
       session = this.sessionFromMapping(mapping, params);
       this.sessions.set(params.sessionId, session);
-      console.error(`[acp] loaded session ${params.sessionId} -> thread ${mapping.threadId}`);
+      console.error(`[acp] loaded session ${params.sessionId} -> thread ${session.threadId}`);
     }
+    await this.attachSession(params, session);
 
-    if (session.threadId) {
+    if (session.threadId || isSharedSessionId(params.sessionId)) {
       await this.replayThread(params.sessionId, session, (notification) => this.client.sessionUpdate(notification));
       await this.publishSessionInfo(params.sessionId, session);
     }
@@ -798,49 +879,88 @@ export class AmpAcpAgent {
     });
 
     return {
-      configOptions: buildSessionConfigOptions(session),
+      configOptions: buildSessionConfigOptions(session, await this.spaceChoices(params.sessionId, session)),
     };
   }
 
-  /** Sends the Amp thread's history through `send` and refreshes the title and timestamp from the export. */
+  /** Remembers the client's T3 bridge and the session's Space, for grouping and Space turns. */
+  private async attachSession(params: ResumeSessionRequest | LoadSessionRequest, session: SessionState): Promise<void> {
+    session.t3Mcp = findT3McpServer(params.mcpServers) ?? session.t3Mcp;
+    if (isSharedSessionId(params.sessionId)) await this.sessionSpace(params.sessionId, session);
+  }
+
+  /**
+   * Sends the history through `send` and refreshes the title and timestamp from the export.
+   * A session over someone else's thread replays that thread, then the user's own continuation.
+   */
   private async replayThread(
     sessionId: string,
     session: SessionState,
     send: (notification: SessionNotification) => Promise<void>,
   ): Promise<void> {
-    if (!session.threadId) return;
-    try {
-      const thread = await exportThreadDetails(
-        this.exportThread,
-        session.threadId,
-        session.cwd,
-        this.replayRetry.attempts,
-        this.replayRetry.delayMs,
-      );
-      const exportedTitle = thread.title
-        ?.replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, MAX_SESSION_TITLE_LENGTH)
-        .trim();
-      if (exportedTitle) session.title = exportedTitle;
-      if (thread.updatedAt) session.updatedAt = thread.updatedAt;
-      if (!session.model && !session.agentMode && thread.agentMode?.trim()) {
-        const selection = thread.agentMode.trim();
-        if (!LEGACY_DIAL_MODES.has(selection.toLowerCase())) {
-          if (selection.includes('/') || session.models.some((model) => model.modelId === selection)) {
-            session.model = selection;
-          } else {
-            session.agentMode = selection;
+    const shared = isSharedSessionId(sessionId);
+    const threadIds = [...new Set([...(shared ? [sessionId] : []), ...(session.threadId ? [session.threadId] : [])])];
+    const state = createAcpConversionState();
+    for (const threadId of threadIds) {
+      try {
+        const thread = await exportThreadDetails(
+          this.exportThread,
+          threadId,
+          session.cwd,
+          this.replayRetry.attempts,
+          this.replayRetry.delayMs,
+        );
+        if (shared && threadId === sessionId) await this.resolveSourceThread(sessionId, session, thread);
+        const exportedTitle = thread.title
+          ?.replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, MAX_SESSION_TITLE_LENGTH)
+          .trim();
+        if (exportedTitle && threadId === threadIds[0]) {
+          session.title = this.listedTitles.get(sessionId)
+            ?? (shared && session.threadId !== sessionId ? `${SHARED_TITLE_PREFIX}${exportedTitle}` : exportedTitle);
+        }
+        if (thread.updatedAt) session.updatedAt = thread.updatedAt;
+        if (threadId === session.threadId && !session.model && !session.agentMode && thread.agentMode?.trim()) {
+          const selection = thread.agentMode.trim();
+          if (!LEGACY_DIAL_MODES.has(selection.toLowerCase())) {
+            if (selection.includes('/') || session.models.some((model) => model.modelId === selection)) {
+              session.model = selection;
+            } else {
+              session.agentMode = selection;
+            }
           }
         }
+        session.seen[threadId] = settledLength(thread.messages);
+        const messages = shared && threadId === sessionId ? spacePostsAsText(thread.messages) : thread.messages;
+        for (const notification of historyToNotifications(messages, sessionId, state)) {
+          await send(notification);
+        }
+      } catch (e) {
+        // History replay is best-effort: the thread still continues correctly
+        // without it, so a failed export must not fail the load.
+        console.error('[acp] failed to replay thread history', e);
       }
-      for (const notification of historyToNotifications(thread.messages, sessionId, createAcpConversionState())) {
-        await send(notification);
+    }
+  }
+
+  /**
+   * A `T-…` session continues its own thread when the user created it and the
+   * CLI accepts it; otherwise turns go to a new thread. Checked once per process.
+   */
+  private async resolveSourceThread(sessionId: string, s: SessionState, exported?: ExportedThread): Promise<void> {
+    if (s.ownsSourceThread !== undefined || (s.threadId && s.threadId !== sessionId)) return;
+    try {
+      exported ??= await exportThreadDetails(this.exportThread, sessionId, s.cwd, 1, 0);
+      const executor = executorForThread(exported.executorType);
+      s.ownsSourceThread = executor !== undefined && await ownsThread(this.searchThreads, sessionId);
+      if (s.ownsSourceThread && executor) {
+        s.threadId = sessionId;
+        s.executor = executor;
+        await this.persistSessionQuiet(sessionId, s);
       }
     } catch (e) {
-      // History replay is best-effort: the thread still continues correctly
-      // without it, so a failed export must not fail the load.
-      console.error('[acp] failed to replay thread history', e);
+      console.error(`[acp] failed to check ownership of thread ${sessionId}`, e);
     }
   }
 
@@ -899,6 +1019,9 @@ export class AmpAcpAgent {
       ...(mapping.titlePending ? { titlePending: true } : {}),
       mcpStatuses: new Map(),
       acpState: createAcpConversionState(),
+      ...(mapping.space && isAmpThreadId(mapping.space) ? { space: mapping.space } : {}),
+      seen: { ...mapping.seen },
+      t3Mcp: findT3McpServer(params.mcpServers),
     };
   }
 
@@ -918,6 +1041,8 @@ export class AmpAcpAgent {
       ...(s.updatedAt ? { updatedAt: s.updatedAt } : {}),
       ...(s.archived ? { archived: true } : {}),
       ...(s.titlePending ? { titlePending: true } : {}),
+      ...(s.space ? { space: s.space } : {}),
+      ...(Object.keys(s.seen).length > 0 ? { seen: s.seen } : {}),
     });
   }
 
@@ -973,6 +1098,7 @@ export class AmpAcpAgent {
     // Rebuilding a busy session would orphan its turn: cancel and close could no longer reach it.
     const session = live && (live.active || live.queue.length > 0) ? live : this.sessionFromMapping(mapping, params);
     this.sessions.set(params.sessionId, session);
+    await this.attachSession(params, session);
     if (options.replay) await this.replayThread(params.sessionId, session, options.replay);
     await this.publishSessionInfo(params.sessionId, session);
     setImmediate(async () => {
@@ -988,7 +1114,7 @@ export class AmpAcpAgent {
         console.error('[acp] failed to send available_commands_update', e);
       }
     });
-    return { configOptions: buildSessionConfigOptions(session) };
+    return { configOptions: buildSessionConfigOptions(session, await this.spaceChoices(params.sessionId, session)) };
   }
 
   private supportsNotices(): boolean {
@@ -1151,6 +1277,15 @@ export class AmpAcpAgent {
         archived: mapping.archived === true,
       });
     }
+    // Space and shared rows come first: they carry the Space or owner in their title.
+    const knownSessions = new Set(mappings.map((mapping) => mapping.sessionId));
+    if (matchesArchived(false)) {
+      for (const session of [...await this.listSpaceSessions(params.cwd), ...await this.listSharedSessions(params.cwd)]) {
+        if (knownThreads.has(session.sessionId) || knownSessions.has(session.sessionId)) continue;
+        knownThreads.add(session.sessionId);
+        entries.push({ ...session, archived: false });
+      }
+    }
     for (const thread of ampThreads) {
       if (knownThreads.has(thread.threadId)) continue;
       knownThreads.add(thread.threadId);
@@ -1189,6 +1324,198 @@ export class AmpAcpAgent {
       sessions: page,
       ...(nextOffset < entries.length ? { nextCursor: encodeSessionCursor(nextOffset) } : {}),
     };
+  }
+
+  /** Spaces from `AMP_ACP_SPACES` and the threads they created. A failed search skips that Space. */
+  private async listSpaceSessions(cwd: string | null | undefined): Promise<SessionInfo[]> {
+    const ids = spaceIds();
+    if (ids.length === 0) return [];
+    const sessionCwd = cwd && path.isAbsolute(cwd) ? cwd : process.cwd();
+    const spaces = await Promise.all(ids.map((id) => findSpaceThreads(this.searchThreads, id, SESSION_LIST_PAGE_SIZE).catch((e) => {
+      console.error(`[acp] failed to list Space ${id}`, e);
+      return [];
+    })));
+    return spaces.flat().map((row) => {
+      const title = spaceThreadTitle(row);
+      this.listedTitles.set(row.thread.id, title);
+      this.spaceTitles.set(row.spaceId, row.spaceTitle);
+      this.spaceOfThread.set(row.thread.id, row.spaceId);
+      return {
+        sessionId: row.thread.id,
+        cwd: sessionCwd,
+        title,
+        ...(row.thread.updatedAt ? { updatedAt: row.thread.updatedAt } : {}),
+        _meta: { amp: { spaceId: row.spaceId, spaceTitle: row.spaceTitle, kind: row.kind, owned: row.owned } },
+      };
+    });
+  }
+
+  private async spaceTitle(spaceId: string): Promise<string> {
+    const known = this.spaceTitles.get(spaceId);
+    if (known) return known;
+    try {
+      const title = (await this.searchThreads(`id:${spaceId}`, 1))[0]?.title?.trim();
+      if (title) {
+        this.spaceTitles.set(spaceId, title);
+        return title;
+      }
+    } catch (e) {
+      console.error(`[acp] failed to read the title of Space ${spaceId}`, e);
+    }
+    return spaceId;
+  }
+
+  /** Spaces a session without a thread yet can start in. */
+  private async spaceChoices(sessionId: string, s: SessionState): Promise<{ id: string; title: string }[]> {
+    const ids = spaceIds();
+    if (ids.length === 0 || isAmpThreadId(sessionId) || (s.threadId && !s.space)) return [];
+    return Promise.all(ids.map(async (id) => ({ id, title: await this.spaceTitle(id) })));
+  }
+
+  private async setSpace(sessionId: string, s: SessionState, value: string): Promise<SetSessionConfigOptionResponse> {
+    const creatingThread = s.active !== null && !s.active.controller.signal.aborted;
+    if (s.threadId || creatingThread || isAmpThreadId(sessionId)) {
+      throw RequestError.invalidParams(undefined, 'Pick the Amp Space before the first message of a new thread.');
+    }
+    const space = value === NO_SPACE ? undefined : spaceIds().find((id) => id === value);
+    if (value !== NO_SPACE && !space) throw RequestError.invalidParams(undefined, `Unknown Amp Space: ${value}`);
+    this.resetCliProcessForConfigChange(sessionId, s);
+    if (space) {
+      s.space = space;
+      s.executor = 'orb';
+    } else {
+      delete s.space;
+    }
+    await this.persistSessionQuiet(sessionId, s);
+    const configOptions = buildSessionConfigOptions(s, await this.spaceChoices(sessionId, s));
+    try {
+      await this.client.sessionUpdate({ sessionId, update: { sessionUpdate: 'config_option_update', configOptions } });
+    } catch (e) {
+      console.error('[acp] failed to send config_option_update', e);
+    }
+    return { configOptions };
+  }
+
+  /** The Space of a session, from its settings or from the Space listings. */
+  private async sessionSpace(sessionId: string, s: SessionState): Promise<string | undefined> {
+    if (s.space) return s.space;
+    if (!isAmpThreadId(sessionId)) return undefined;
+    const ids = spaceIds();
+    if (ids.length === 0) return undefined;
+    let space = ids.includes(sessionId) ? sessionId : this.spaceOfThread.get(sessionId);
+    if (!space) {
+      await this.listSpaceSessions(s.cwd);
+      space = this.spaceOfThread.get(sessionId);
+    }
+    if (!space || space === sessionId && !ids.includes(space)) return undefined;
+    s.space = space;
+    await this.persistSessionQuiet(sessionId, s);
+    return space;
+  }
+
+  /** Once per process, put the T3 thread in its Space's group. T3 accepts it only during a turn. */
+  private async groupInSpace(s: SessionState, space: string | undefined): Promise<void> {
+    if (!space || !s.t3Mcp) return;
+    const group = spaceGroup(space, await this.spaceTitle(space));
+    if (s.groupedAs === group.id) return;
+    s.groupedAs = group.id;
+    try {
+      await this.groupThread(s.t3Mcp, group);
+    } catch (e) {
+      console.error(`[acp] could not put the T3 thread in group ${group.id}: ${e instanceof Error ? e.message : e}`);
+    }
+  }
+
+  private async sendAgentText(sessionId: string, text: string): Promise<void> {
+    await this.client.sessionUpdate({
+      sessionId,
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } },
+    });
+  }
+
+  private async explainSpaceChat(sessionId: string): Promise<PromptResponse> {
+    const startsHere = spaceIds(process.env.AMP_ACP_DEFAULT_SPACE ?? '')[0] === sessionId;
+    await this.sendAgentText(sessionId, [
+      'The Amp CLI cannot post in a Space chat, so this message was not sent.',
+      '',
+      '- **/sync** shows what is new in the Space.',
+      startsHere
+        ? '- To start work in this Space, open a new thread with this provider: it starts in the Space.'
+        : '- To start work in this Space, open a new thread with this provider and pick the Space in **Amp Space**.',
+      `- To post in the chat itself, use the web: ${ampThreadUrl(sessionId)}`,
+    ].join('\n'));
+    return { stopReason: 'end_turn' };
+  }
+
+  /**
+   * Shows the messages Amp added since the user last looked, as quotes. The
+   * client drops updates sent outside a turn, so this runs inside one.
+   */
+  private async catchUp(sessionId: string, s: SessionState): Promise<number> {
+    const shared = isSharedSessionId(sessionId);
+    const threadIds = [...new Set([...(shared ? [sessionId] : []), ...(s.threadId ? [s.threadId] : [])])];
+    let shown = 0;
+    for (const threadId of threadIds) {
+      try {
+        const thread = await exportThreadDetails(this.exportThread, threadId, s.cwd, 1, 0);
+        const settled = settledLength(thread.messages);
+        const seen = s.seen[threadId];
+        s.seen[threadId] = settled;
+        if (seen === undefined || seen >= settled) continue;
+        const fresh = thread.messages.slice(seen, settled);
+        const messages = threadId === sessionId && shared ? spacePostsAsText(fresh) : fresh;
+        if (shown === 0) await this.sendAgentText(sessionId, '**New in Amp since you last looked**\n\n');
+        for (const notification of historyToNotifications(messages, sessionId, createAcpConversionState())) {
+          await this.client.sessionUpdate({ ...notification, update: quoteOutsideMessage(notification.update) });
+        }
+        shown += fresh.length;
+      } catch (e) {
+        console.error(`[acp] failed to catch up on thread ${threadId}`, e);
+      }
+    }
+    await this.persistSessionQuiet(sessionId, s);
+    return shown;
+  }
+
+  private async syncTurn(sessionId: string, s: SessionState): Promise<PromptResponse> {
+    await this.groupInSpace(s, await this.sessionSpace(sessionId, s));
+    if (!isSharedSessionId(sessionId) && !s.threadId) {
+      await this.sendAgentText(sessionId, 'This session has no Amp thread yet.');
+    } else if (await this.catchUp(sessionId, s) === 0) {
+      await this.sendAgentText(sessionId, 'Nothing new in Amp since you last looked.');
+    }
+    return { stopReason: 'end_turn' };
+  }
+
+  /** After a turn, count the thread's messages as seen, so `/sync` does not show them again. */
+  private async markSeen(s: SessionState): Promise<void> {
+    const threadId = s.threadId;
+    if (!threadId) return;
+    try {
+      const thread = await exportThreadDetails(this.exportThread, threadId, s.cwd, 1, 0);
+      s.seen[threadId] = settledLength(thread.messages);
+    } catch (e) {
+      console.error(`[acp] failed to read thread ${threadId} after the turn`, e);
+    }
+  }
+
+  /** Threads other users share, opt-in with `AMP_ACP_SHARED_THREADS`. A failed search lists none. */
+  private async listSharedSessions(cwd: string | null | undefined): Promise<SessionInfo[]> {
+    const query = sharedThreadsQuery();
+    if (!query) return [];
+    try {
+      const threads = await findSharedThreads(this.searchThreads, query, SESSION_LIST_PAGE_SIZE);
+      const sessionCwd = cwd && path.isAbsolute(cwd) ? cwd : process.cwd();
+      return threads.map((thread) => ({
+        sessionId: thread.id,
+        cwd: sessionCwd,
+        title: `${SHARED_TITLE_PREFIX}${thread.title?.trim() || thread.id}`,
+        ...(thread.updatedAt ? { updatedAt: thread.updatedAt } : {}),
+      }));
+    } catch (e) {
+      console.error('[acp] failed to list shared threads', e);
+      return [];
+    }
   }
 
   async deleteSession(params: DeleteSessionRequest): Promise<DeleteSessionResponse> {
@@ -1331,11 +1658,15 @@ export class AmpAcpAgent {
     return { configOptions: buildSessionConfigOptions(this.createSessionState(cwd, {})) };
   }
 
-  /** Stored mapping, or a synthetic one when an Amp thread ID is loaded directly. */
+  /**
+   * Stored mapping, or a synthetic one when an Amp thread ID is loaded directly.
+   * With shared threads or Spaces on, the thread may be someone else's: it gets
+   * no thread until loading checks who owns it, so nothing writes to it.
+   */
   private async findMapping(sessionId: string): Promise<AmpThreadMapping | null> {
     const mapping = await this.threadStore.load(sessionId);
     if (mapping) return mapping;
-    if (isAmpThreadId(sessionId)) return { sessionId, threadId: sessionId };
+    if (isAmpThreadId(sessionId)) return { sessionId, threadId: isSharedSessionId(sessionId) ? null : sessionId };
     return null;
   }
 
@@ -1496,10 +1827,29 @@ export class AmpAcpAgent {
     s: SessionState,
     turn: ActiveTurn,
   ): Promise<PromptResponse> {
-    const { textInput, content, hasImages } = preparePrompt(params.prompt);
+    if (userRequestText(params.prompt) === '/sync') return this.syncTurn(params.sessionId, s);
+    const shared = isSharedSessionId(params.sessionId);
+    if (shared) await this.resolveSourceThread(params.sessionId, s);
+    const ownSource = shared && s.ownsSourceThread === true;
+    if (shared && !ownSource && s.threadId === params.sessionId) {
+      throw RequestError.internalError(undefined, `Refusing to write to shared Amp thread ${params.sessionId}`);
+    }
+    // Plain sessions skip these lookups, so their turns start without delay.
+    const space = s.space ?? (shared ? await this.sessionSpace(params.sessionId, s) : undefined);
+    if (space) await this.groupInSpace(s, space);
+    if (space && space === params.sessionId && !s.threadId) return this.explainSpaceChat(params.sessionId);
+    if (shared) await this.catchUp(params.sessionId, s);
+    // Work that starts from a Space or one of its threads starts a new thread in that Space.
+    const startsInSpace = space !== undefined && !s.threadId && !ownSource;
+    if (startsInSpace) s.executor = 'orb';
+    const reference = startsInSpace ? withSpaceThreadReference : withSharedThreadReference;
+    const prompt = shared && !s.threadId ? reference(params.prompt, params.sessionId) : params.prompt;
+    const { textInput, content, hasImages } = preparePrompt(prompt);
     if (!s.title) s.title = titleFromPrompt(params.prompt);
 
-    const transport = s.executor === 'orb' ? this.orbTransport : this.transport;
+    // The SDK adds `--mode medium`, which would switch the mode of an existing orb
+    // thread, and cannot pass `--space`.
+    const transport = s.executor === 'orb' && !ownSource && !s.space ? this.orbTransport : this.transport;
     if (transport.name === 'cli') s.processStarted = true;
     // Effort needs a model, and explicit models always run through the CLI.
     const effort: AmpEffort | undefined = s.model && s.effort !== 'auto' ? s.effort : undefined;
@@ -1516,7 +1866,13 @@ export class AmpAcpAgent {
 
     if (s.executor === 'orb') {
       const project = process.env.AMP_ACP_ORB_PROJECT?.trim();
-      if (project) options.project = project;
+      if (startsInSpace) {
+        const spaceProject = spaceConfigs().find((config) => config.id === space)?.project;
+        if (spaceProject) options.project = spaceProject;
+      } else if (project && !ownSource && !s.space) {
+        // An existing orb thread keeps its own project.
+        options.project = project;
+      }
     } else {
       if (s.mode === 'bypass') {
         options.dangerouslyAllowAll = true;
@@ -1529,16 +1885,19 @@ export class AmpAcpAgent {
 
     if (s.threadId) {
       options.continue = s.threadId;
-    } else if (process.env.AMP_ACP_CONTINUE_LATEST) {
+    } else if (process.env.AMP_ACP_CONTINUE_LATEST && !shared) {
       options.continue = true;
       console.error('[acp] AMP_ACP_CONTINUE_LATEST set; continuing latest thread on this installation');
       if (s.model || effort) {
         console.error('[acp] the continued thread keeps the model and effort Amp pinned for it; ignoring the selected model/effort on this first turn');
       }
     } else {
-      if (s.title) options.title = s.title;
+      // A shared session's title names the thread it came from, not the new one.
+      const title = shared ? titleFromPrompt(params.prompt) : s.title;
+      if (title) options.title = title;
       if (s.speed !== 'standard') options.speed = s.speed;
       applyThreadCreationEnvironment(options, s.executor);
+      if (startsInSpace) options.space = space;
     }
 
     if (options.orbSandbox && s.executor === 'orb' && this.orbTransport.name !== 'api') {
@@ -1577,6 +1936,9 @@ export class AmpAcpAgent {
           }
           if (s.threadId && s.threadId !== message.session_id) {
             throw new Error(`Amp changed thread ID from ${s.threadId} to ${message.session_id}`);
+          }
+          if (shared && !ownSource && message.session_id === params.sessionId) {
+            throw new Error(`Amp ran a turn in shared thread ${params.sessionId}`);
           }
           if (!s.threadId) {
             s.threadId = message.session_id;
@@ -1638,6 +2000,7 @@ export class AmpAcpAgent {
     } finally {
       s.updatedAt = new Date().toISOString();
       await this.publishSessionInfo(params.sessionId, s);
+      if (shared || s.space) void this.markSeen(s);
     }
   }
 
@@ -1699,6 +2062,7 @@ export class AmpAcpAgent {
     if (typeof params.value !== 'string') {
       throw new Error(`Unsupported value for ${params.configId}`);
     }
+    if (params.configId === CONFIG_SPACE) return this.setSpace(params.sessionId, s, params.value);
 
     const next = {
       executor: s.executor,
@@ -1787,7 +2151,7 @@ export class AmpAcpAgent {
 
     await this.persistSessionQuiet(params.sessionId, s);
 
-    const configOptions = buildSessionConfigOptions(s);
+    const configOptions = buildSessionConfigOptions(s, await this.spaceChoices(params.sessionId, s));
     try {
       await this.client.sessionUpdate({
         sessionId: params.sessionId,
