@@ -41,7 +41,7 @@ This is an ACP (Agent Client Protocol) adapter that bridges Amp Code to ACP-comp
 - Use `console.error` for logging (stdout is for ACP protocol only)
 - Error handling: throw `RequestError` from `@agentclientprotocol/sdk` for protocol errors
 - Naming: camelCase for variables/functions, PascalCase for classes/interfaces
-- Tests: `bunfig.toml` preloads `test/preload.ts`, which points `AMP_ACP_STATE_DIR` at a temp dir for every `bun test` run. A test that overrides it must restore the old value, not delete it
+- Tests: `bunfig.toml` preloads `test/preload.ts`, which points `AMP_ACP_STATE_DIR`, `AMP_ACP_SYSTEM_PLUGIN_DIR`, and `AMP_ACP_AMP_SECRETS_FILE` at temp paths for every `bun test` run, so tests never read the user's state, Amp plugins, or Amp sign-in. A test that overrides one must restore the old value, not delete it
 - Tests: unit tests that build `AmpAcpAgent` inject `discoverModels` and `discoverPluginModes`, so they never spawn the real `amp` CLI
 
 ## Update Protocol

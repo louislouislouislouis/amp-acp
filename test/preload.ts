@@ -9,6 +9,8 @@ process.env.AMP_ACP_STATE_DIR = stateDir;
 // Nor read the user's Amp plugins, such as an installed hidden-instructions plugin.
 const pluginDir = mkdtempSync(path.join(os.tmpdir(), 'amp-acp-test-plugins-'));
 process.env.AMP_ACP_SYSTEM_PLUGIN_DIR = pluginDir;
+// Nor the user's Amp sign-in: Space chat posts and author lookups would reach ampcode.com with it.
+process.env.AMP_ACP_AMP_SECRETS_FILE = path.join(pluginDir, 'no-amp-secrets.json');
 afterAll(() => {
   rmSync(stateDir, { recursive: true, force: true });
   rmSync(pluginDir, { recursive: true, force: true });

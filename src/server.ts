@@ -1574,7 +1574,9 @@ export class AmpAcpAgent {
         for (const [index, message] of messages.entries()) {
           const notifications = historyToNotifications([message], sessionId, state);
           if (notifications.length === 0) continue;
-          const author = notifications.some((notification) => notification.update.sessionUpdate === 'user_message_chunk')
+          // Colleagues write in the shared thread or Space; the user's own continuation has only the user.
+          const author = shared && threadId === sessionId
+            && notifications.some((notification) => notification.update.sessionUpdate === 'user_message_chunk')
             ? await this.resolveOutsideAuthor(threadId, fresh[index]!, isSpace)
             : undefined;
           for (const notification of notifications) {

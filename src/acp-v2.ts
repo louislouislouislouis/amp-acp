@@ -26,7 +26,7 @@ import { ampEventsApiFromEnv } from './amp-api.js';
 import { isAmpThreadId } from './amp-transport.js';
 import { LiveFollow, StreamLiveFollow, type Follow } from './live-follow.js';
 import { AmpAcpAgent, preparePrompt } from './server.js';
-import { spaceChatView, spaceIds } from './shared-threads.js';
+import { isSharedSessionId, spaceChatView, spaceIds } from './shared-threads.js';
 
 const PACKAGE_VERSION: string = packageJson.version;
 const PLAN_ID = 'amp-plan';
@@ -297,7 +297,10 @@ export class AcpV2Adapter {
     this.live.follow(sessionId, threadId, {
       // As in catch-up: a shared thread followed under its own ID may be a Space chat.
       ...(threadId === sessionId ? { view: spaceChatView(isSpace) } : {}),
-      author: (message) => this.inner.resolveOutsideAuthor(threadId, message, isSpace),
+      // Colleagues write in shared threads and Spaces; elsewhere an outside message is the user's own.
+      ...(threadId === sessionId && isSharedSessionId(sessionId)
+        ? { author: (message: Parameters<AmpAcpAgent['resolveOutsideAuthor']>[1]) => this.inner.resolveOutsideAuthor(threadId, message, isSpace) }
+        : {}),
       update: (update) => this.sendUpdate(sessionId, toAcpV2Update(update as SessionUpdate)),
       state: async (state) => {
         await this.sendUpdate(sessionId, {

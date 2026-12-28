@@ -45,7 +45,10 @@ export function defaultAmpBaseUrl(baseUrl?: string): string {
   return (baseUrl ?? process.env.AMP_URL ?? 'https://ampcode.com').replace(/\/$/, '');
 }
 
+/** The Amp CLI's stored sign-in; `AMP_ACP_AMP_SECRETS_FILE` points elsewhere, as tests do. */
 export function defaultSecretsFile(): string {
+  const override = process.env.AMP_ACP_AMP_SECRETS_FILE?.trim();
+  if (override) return override;
   const data = process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share');
   return path.join(data, 'amp', 'secrets.json');
 }
